@@ -5,6 +5,7 @@ from datetime import datetime, timezone, timedelta
 import html as html_lib
 import json
 import re
+import time
 import urllib.parse
 import urllib.request
 
@@ -151,26 +152,40 @@ for _tkr, _disp, _aliases in GLOBAL_STOCK_ALIASES:
         NAME_TO_TICKER[_al.replace(" ", "").upper()] = (_tkr, _disp)
 
 
+class _TransientFetchError(Exception):
+    """일시적 외부 API 조회 실패 시 캐시 오염을 방지하기 위한 내부 예외"""
+
+
 @st.cache_data(ttl=86400, show_spinner=False)
+def _search_naver_stock_code_cached(query: str) -> tuple[str, str]:
+    qs = urllib.parse.urlencode({"query": query, "target": "stock"})
+    url = f"https://m.stock.naver.com/front-api/search/autoComplete?{qs}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            "Referer": "https://m.stock.naver.com/",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=4.5) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    items = (data.get("result") or {}).get("items") or []
+    for item in items:
+        code = str(item.get("code") or "").strip()
+        name = str(item.get("name") or "").strip()
+        type_name = str(item.get("typeName") or "").strip()
+        if re.fullmatch(r"\d{6}", code):
+            suffix = ".KQ" if "코스닥" in type_name else ".KS"
+            return f"{code}{suffix}", name
+    raise _TransientFetchError("no match")
+
+
 def search_naver_stock_code(query: str) -> tuple[str | None, str | None]:
-    """사전에 없는 국내 종목명 입력 시 네이버 자동완성 무료 API로 자동 검색"""
+    """사전에 없는 국내 종목명 입력 시 네이버 자동완성 무료 API로 자동 검색 (실패 결과는 캐시하지 않음)"""
     try:
-        qs = urllib.parse.urlencode({"query": query, "target": "stock"})
-        url = f"https://m.stock.naver.com/front-api/search/autoComplete?{qs}"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=4.0) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        items = (data.get("result") or {}).get("items") or []
-        for item in items:
-            code = str(item.get("code") or "").strip()
-            name = str(item.get("name") or "").strip()
-            type_name = str(item.get("typeName") or "").strip()
-            if re.fullmatch(r"\d{6}", code):
-                suffix = ".KQ" if "코스닥" in type_name else ".KS"
-                return f"{code}{suffix}", name
+        return _search_naver_stock_code_cached(query)
     except Exception:
-        pass
-    return None, None
+        return None, None
 
 
 def resolve_user_query(raw_query: str) -> tuple[str, str | None]:
@@ -611,13 +626,69 @@ def fetch_naver_kr_bundle(code6: str) -> dict:
 # ─────────────────────────────────────────────────────────────────────────────
 # 4. Yahoo Finance 글로벌 데이터 수집 (10분 자동 최신화)
 # ─────────────────────────────────────────────────────────────────────────────
-@st.cache_data(ttl=600, show_spinner=False)
-def fetch_stock_bundle(ticker: str) -> dict:
-    stock = yf.Ticker(ticker)
+def _make_yf_ticker(ticker: str, fresh_cffi: bool = False):
+    if fresh_cffi:
+        try:
+            from curl_cffi import requests as cffi_requests
+            session = cffi_requests.Session(impersonate="chrome")
+            return yf.Ticker(ticker, session=session)
+        except Exception:
+            pass
+    return yf.Ticker(ticker)
+
+
+def _merge_fast_info(stock, info: dict) -> dict:
+    """stock.info가 일시 차단/누락된 경우 fast_info에서 핵심 시세·시총·통화 보완"""
+    merged = dict(info or {})
     try:
-        info = stock.info or {}
+        fi = stock.fast_info
+        if fi is not None:
+            def _fi_get(key):
+                try:
+                    return fi.get(key) if hasattr(fi, "get") else getattr(fi, key, None)
+                except Exception:
+                    return None
+
+            last_p = _fi_get("last_price") or _fi_get("lastPrice")
+            if last_p and not merged.get("currentPrice"):
+                merged["currentPrice"] = float(last_p)
+            mcap = _fi_get("market_cap") or _fi_get("marketCap")
+            if mcap and not merged.get("marketCap"):
+                merged["marketCap"] = float(mcap)
+            ccy = _fi_get("currency")
+            if ccy and not merged.get("currency"):
+                merged["currency"] = str(ccy)
+            y_high = _fi_get("year_high") or _fi_get("yearHigh")
+            if y_high and not merged.get("fiftyTwoWeekHigh"):
+                merged["fiftyTwoWeekHigh"] = float(y_high)
+            y_low = _fi_get("year_low") or _fi_get("yearLow")
+            if y_low and not merged.get("fiftyTwoWeekLow"):
+                merged["fiftyTwoWeekLow"] = float(y_low)
     except Exception:
-        info = {}
+        pass
+    return merged
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _fetch_stock_bundle_cached(ticker: str) -> dict:
+    info: dict = {}
+    info_error = ""
+    stock = _make_yf_ticker(ticker, fresh_cffi=False)
+
+    for attempt in range(2):
+        if attempt > 0:
+            time.sleep(0.8)
+            stock = _make_yf_ticker(ticker, fresh_cffi=True)
+        try:
+            cand = stock.info or {}
+            if isinstance(cand, dict) and ("shortName" in cand or "longName" in cand or cand.get("currentPrice") or cand.get("regularMarketPrice")):
+                info = cand
+                info_error = ""
+                break
+        except Exception as exc:
+            info_error = str(exc)
+
+    info = _merge_fast_info(stock, info)
 
     def safe_df(attr_name: str) -> pd.DataFrame:
         try:
@@ -633,14 +704,31 @@ def fetch_stock_bundle(ticker: str) -> dict:
         except Exception:
             return default
 
-    try:
-        hist_1y = stock.history(period="1y")
-        if not isinstance(hist_1y, pd.DataFrame):
-            hist_1y = pd.DataFrame()
-        elif isinstance(hist_1y.columns, pd.MultiIndex):
-            hist_1y.columns = hist_1y.columns.get_level_values(0)
-    except Exception:
-        hist_1y = pd.DataFrame()
+    hist_1y = pd.DataFrame()
+    for attempt in range(2):
+        try:
+            tk_obj = stock if attempt == 0 else _make_yf_ticker(ticker, fresh_cffi=True)
+            h = tk_obj.history(period="1y")
+            if isinstance(h, pd.DataFrame) and not h.empty:
+                if isinstance(h.columns, pd.MultiIndex):
+                    h.columns = h.columns.get_level_values(0)
+                hist_1y = h
+                break
+        except Exception as exc:
+            if not info_error:
+                info_error = str(exc)
+
+    fin_df = safe_df("financials")
+    has_usable_yahoo = bool(
+        info.get("shortName")
+        or info.get("longName")
+        or info.get("currentPrice")
+        or info.get("regularMarketPrice")
+        or not hist_1y.empty
+        or not fin_df.empty
+    )
+    if not has_usable_yahoo:
+        raise _TransientFetchError(info_error or "Yahoo Finance에서 데이터를 받지 못했습니다.")
 
     divs = safe_any("dividends", pd.Series(dtype=float))
     if not isinstance(divs, pd.Series):
@@ -661,8 +749,9 @@ def fetch_stock_bundle(ticker: str) -> dict:
     kst_now = datetime.now(timezone(timedelta(hours=9))).strftime("%Y-%m-%d %H:%M KST")
     return {
         "fetched_at": kst_now,
+        "error": info_error,
         "info": info,
-        "financials": safe_df("financials"),
+        "financials": fin_df,
         "balance_sheet": safe_df("balance_sheet"),
         "cashflow": safe_df("cashflow"),
         "q_financials": safe_df("quarterly_financials"),
@@ -677,6 +766,36 @@ def fetch_stock_bundle(ticker: str) -> dict:
         "calendar": calendar_data,
         "news": news_list,
     }
+
+
+def fetch_stock_bundle(ticker: str) -> dict:
+    """Yahoo Finance 데이터 조회 (실패 결과는 캐시하지 않음)"""
+    try:
+        return _fetch_stock_bundle_cached(ticker)
+    except Exception as exc:
+        kst_now = datetime.now(timezone(timedelta(hours=9))).strftime("%Y-%m-%d %H:%M KST")
+        return {
+            "fetched_at": kst_now,
+            "error": str(exc),
+            "info": {},
+            "financials": pd.DataFrame(),
+            "balance_sheet": pd.DataFrame(),
+            "cashflow": pd.DataFrame(),
+            "q_financials": pd.DataFrame(),
+            "q_balance_sheet": pd.DataFrame(),
+            "q_cashflow": pd.DataFrame(),
+            "hist_1y": pd.DataFrame(),
+            "dividends": pd.Series(dtype=float),
+            "rec_summary": pd.DataFrame(),
+            "upgrades_downgrades": pd.DataFrame(),
+            "earnings_history": pd.DataFrame(),
+            "earnings_dates": pd.DataFrame(),
+            "calendar": {},
+            "news": [],
+        }
+
+
+fetch_stock_bundle.clear = _fetch_stock_bundle_cached.clear
 
 
 @st.cache_data(ttl=600, show_spinner=False)
@@ -2286,15 +2405,54 @@ if ticker:
     with st.spinner(f"{resolved_kr_name or ticker} 최신 주가 · 재무제표 · 증권사별 목표주가를 불러오는 중..."):
         bundle = fetch_stock_bundle(ticker)
         naver_bundle = fetch_naver_kr_bundle(kr_code6) if kr_code6 else None
-        info = bundle["info"]
+        info = dict(bundle["info"] or {})
+        if kr_code6 and not info.get("currency"):
+            info["currency"] = "KRW"
+        bundle_for_analysis = dict(bundle, info=info)
 
-    if not info or ("shortName" not in info and "longName" not in info):
-        st.error(
-            f"'{raw_query}' 종목을 찾을 수 없거나 일시적으로 데이터를 불러오지 못했습니다. "
-            "한글 종목명(예: SK하이닉스, 현대차, 기아) 또는 영문 티커(예: NVDA, MSFT, 7203.T)로 다시 시도해 주세요."
+    has_yahoo_full_info = bool(info.get("shortName") or info.get("longName"))
+    has_yahoo_any = bool(
+        has_yahoo_full_info
+        or info.get("currentPrice")
+        or info.get("regularMarketPrice")
+        or not bundle["hist_1y"].empty
+        or not bundle["financials"].empty
+    )
+    has_naver_any = bool(
+        naver_bundle and (
+            naver_bundle.get("realtime_price")
+            or naver_bundle.get("kr_name")
+            or not naver_bundle["naver_finance_df"].empty
+            or not naver_bundle["broker_targets_df"].empty
         )
+    )
+
+    if not has_yahoo_any and not has_naver_any:
+        err_msg = str(bundle.get("error") or "")
+        if "429" in err_msg or "Too Many Requests" in err_msg or "Rate" in err_msg:
+            st.error(
+                f"'{raw_query}' 데이터를 불러오는 중 Yahoo Finance 서버의 일시적 요청 제한(429)이 발생했습니다. "
+                "잠시 후 아래 버튼을 눌러 다시 시도해 주세요."
+            )
+        else:
+            st.error(
+                f"'{raw_query}' 종목을 찾을 수 없거나 일시적으로 데이터를 불러오지 못했습니다. "
+                "한글 종목명(예: SK하이닉스, 현대차, 기아) 또는 영문 티커(예: NVDA, MSFT, 7203.T)로 다시 시도해 주세요."
+            )
+        if err_msg:
+            st.caption(f"참고 오류 내용: {err_msg[:200]}")
+        if st.button("🔄 다시 시도", key=f"retry_{ticker}"):
+            fetch_stock_bundle.clear()
+            fetch_naver_kr_bundle.clear()
+            st.rerun()
     else:
-        metrics, trend_df, raw_audit = analyze_financials(bundle, naver_bundle=naver_bundle)
+        if not has_yahoo_full_info:
+            st.warning(
+                "Yahoo Finance 상세 데이터 요청이 일시적으로 지연·제한되어 현재 조회 가능한 정보(네이버 금융·시세 등)를 우선 표시합니다. "
+                "잠시 후 우측의 **'🔄 지금 최신화'**를 누르면 전체 재무 데이터가 다시 불러와집니다."
+            )
+
+        metrics, trend_df, raw_audit = analyze_financials(bundle_for_analysis, naver_bundle=naver_bundle)
         all_results = evaluate_all_experts(metrics, use_ttm=use_ttm)
         moat = evaluate_monopoly_power(metrics)
 
