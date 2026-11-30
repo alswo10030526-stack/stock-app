@@ -1632,7 +1632,7 @@ def parse_news_items(news_list: list) -> list[dict]:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 8. 구간별 차등 채점 헬퍼 & 12인 전문가 채점 엔진
+# 8. 구간별 차등 채점 헬퍼 & 13인 전문가 채점 엔진
 # ─────────────────────────────────────────────────────────────────────────────
 def tiered_check(
     details: list,
@@ -1770,12 +1770,14 @@ def evaluate_all_experts(m: dict, use_ttm: bool = True) -> list[dict]:
     roic_v = m["ttm_roic"] if use_ttm else m["avg_roic"]
     opm_v = m["ttm_opm"] if use_ttm else m["avg_opm"]
     gm_v = m["ttm_gm"] if use_ttm else m["avg_gm"]
+    fcfm_v = m["ttm_fcfm"] if use_ttm else m["avg_fcfm"]
     cc_v = m["ttm_cash_conv"] if use_ttm else m["avg_cash_conv"]
 
     roe_note = f"TTM {format_pct(m['ttm_roe'])} / {yrs}년 평균 {format_pct(m['avg_roe'])}"
     roic_note = f"TTM {format_pct(m['ttm_roic'])} / {yrs}년 평균 {format_pct(m['avg_roic'])}"
     opm_note = f"TTM {format_pct(m['ttm_opm'])} / {yrs}년 평균 {format_pct(m['avg_opm'])}"
     gm_note = f"TTM {format_pct(m['ttm_gm'])} / {yrs}년 평균 {format_pct(m['avg_gm'])}"
+    fcfm_note = f"TTM {format_pct(m['ttm_fcfm'])} / {yrs}년 평균 {format_pct(m['avg_fcfm'])}"
     cc_note = f"TTM {format_pct(m['ttm_cash_conv'])} / {yrs}년 평균 {format_pct(m['avg_cash_conv'])}"
     dte_note = f"차입금/자본(미국식) {format_pct(m['dte_debt'])} | 총부채/자본(한국식) {format_pct(m['dte_liab'])}"
     rev_note = f"최근 YoY {format_pct(m['rev_yoy'], True)} / {yrs}년 CAGR {format_pct(m['rev_cagr'])}"
@@ -1984,6 +1986,39 @@ def evaluate_all_experts(m: dict, use_ttm: bool = True) -> list[dict]:
         "배당 매력이 거의 없습니다.",
     ), sub_note=m["div_source"]))
     experts.append(build_expert_result("한국", "🇰🇷", "애널리스트·석학", "윤지호", "ROE-PBR 괴리 · 주주환원", c, d))
+
+    d, c = [], []
+    c.append(tiered_check(d, f"가격결정력 · 매출총이익률 ({mode_tag})", gm_v, "{:.1f}%", "40% 이상", 25, 40, 28, 18, True, (
+        "물가·원가 상승분을 소비자가에 전가할 수 있는 강력한 인플레이션 방어력(가격결정력)입니다.",
+        "비용 상승을 일정 부분 흡수할 수 있는 양호한 마진 구조입니다.",
+        "원가 비중이 다소 높아 인플레이션 국면에서 마진 압박을 받을 수 있습니다.",
+        "가격결정력이 약해 고물가·원가 상승 환경에서 수익성이 쉽게 훼손됩니다.",
+    ), sub_note=gm_note))
+    c.append(tiered_check(d, "고금리 내성 · 차입금비율 (Debt/Equity)", m["dte_debt"], "{:.1f}%", "60% 이하", 25, 60, 100, 160, False, (
+        "차입금 부담이 적어 고금리 장기화·자금 경색 국면에서도 흔들리지 않는 재무 체력입니다.",
+        "금리 변동 속에서도 관리 가능한 안정적 수준의 부채 구조입니다.",
+        "부채 비중이 다소 높아 고금리 지속 시 이자 비용 부담이 커질 수 있습니다.",
+        "과도한 레버리지 구조로 고금리·신용 위기 국면에서 취약성이 큽니다.",
+    ), sub_note=dte_note))
+    c.append(tiered_check(d, f"자생 현금창출력 · FCF 마진 ({mode_tag})", fcfm_v, "{:.1f}%", "12% 이상", 20, 12, 7, 3, True, (
+        "현금 부족 시대에도 외부 차입 없이 자체적으로 풍부한 현금흐름을 창출하는 우량 체력입니다.",
+        "설비투자 이후에도 꾸준히 현금이 남는 건전한 캐시플로우 구조입니다.",
+        "현금흐름 여력이 얇아 대규모 투자나 경기 둔화 시 자금 여유가 빠듯할 수 있습니다.",
+        "잉여현금흐름이 부족하거나 유출 상태로 외부 자금 조달 의존도가 높습니다.",
+    ), sub_note=fcfm_note))
+    c.append(tiered_check(d, "위기 방어 완충재 · 유동비율", m["curr_r"], "{:.2f}배", "1.5배 이상", 15, 1.5, 1.2, 1.0, True, (
+        "매크로 충격과 유동성 경색이 와도 견디고 기회를 잡을 수 있는 넉넉한 단기 안전판입니다.",
+        "단기 채무 대응에 무리가 없는 안정적인 유동성입니다.",
+        "단기 유동성 여유가 빠듯해 경기 침체 시 자금 관리 점검이 필요합니다.",
+        "유동부채가 유동자산에 육박하거나 상회해 유동성 위기에 취약합니다.",
+    ), sub_note=f"유동자산 / 유동부채 | 순현금비율 {format_pct(m['net_cash_ratio'])}"))
+    c.append(tiered_check(d, f"경기 둔화 방어 · 영업이익률 ({mode_tag})", opm_v, "{:.1f}%", "15% 이상", 15, 15, 10, 5, True, (
+        "성장 둔화와 변동성 장세 속에서도 본업 이익 체력을 지키는 탄탄한 수익 구조입니다.",
+        "무난한 본업 마진으로 긴 호흡의 보유에 적합한 체력을 갖췄습니다.",
+        "이익률이 얇아 경기 하강 시 실적 변동성이 커질 수 있습니다.",
+        "본업 수익성이 낮아 거시경제 역풍에 버티기 어렵습니다.",
+    ), sub_note=opm_note))
+    experts.append(build_expert_result("한국", "🇰🇷", "애널리스트·석학", "오건영 단장", "고금리·인플레 생존력 · 현금흐름", c, d))
 
     # ── 🇬🇧🇩🇪 유럽 ────────────────────────────────────────────────────────
     d, c = [], []
