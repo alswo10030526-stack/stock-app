@@ -2263,17 +2263,6 @@ st.caption("한글 종목명 검색(한국 시총 TOP 50+) · 증권사별 개�
 if "search_input" not in st.session_state:
     st.session_state.search_input = "SK하이닉스"
 
-
-def set_search_query(q: str):
-    st.session_state.search_input = q
-
-
-# 빠른 검색 버튼 (모바일에서도 깔끔하게 보이도록 6개 균등 배치)
-q_cols = st.columns(6)
-quick_picks = ["SK하이닉스", "삼성전자", "현대차", "기아", "엔비디아", "마이크로소프트"]
-for col, label in zip(q_cols, quick_picks):
-    col.button(label, on_click=set_search_query, args=(label,), use_container_width=True)
-
 # 검색창 & 필터
 col_search, col_country, col_role, col_mode = st.columns([2.2, 1.0, 1.1, 1.4])
 with col_search:
