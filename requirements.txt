@@ -1,4 +1,4 @@
-streamlit>=1.36.0
+streamlit>=1.50.0
 yfinance>=0.2.58
 curl_cffi
 pandas>=2.0.0
