@@ -7,6 +7,8 @@ import re
 import pandas as pd
 import yfinance as yf
 
+from free_data_providers import fetch_naver_kr_full_fallback, fetch_naver_world_fallback
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 1. 환율(USD 기준) 변환기 (실시간 조회 + 안전 폴백)
@@ -407,31 +409,54 @@ def get_default_peers(ticker: str, industry: str = "") -> list[str]:
 
 
 def _fetch_single_peer_rev(tk: str, kr_nm: str | None) -> dict | None:
+    # 1순위: Yahoo Finance
     try:
         info = yf.Ticker(tk).info or {}
-        if not info or ("shortName" not in info and "longName" not in info and not info.get("totalRevenue")):
-            return None
         rev = info.get("totalRevenue")
-        if rev is None or pd.isna(rev) or float(rev) <= 0:
-            return None
-        fin_ccy = (info.get("financialCurrency") or info.get("currency") or "USD").strip()
-        opm = info.get("operatingMargins")
-        gm = info.get("grossMargins")
-        mcap = info.get("marketCap")
-        trade_ccy = (info.get("currency") or "USD").strip()
-        disp_name = kr_nm or info.get("shortName") or info.get("longName") or tk
-        return {
-            "ticker": tk,
-            "name": disp_name,
-            "rev_raw": float(rev),
-            "fin_ccy": fin_ccy,
-            "mcap_raw": float(mcap) if (mcap is not None and pd.notna(mcap)) else None,
-            "trade_ccy": trade_ccy,
-            "opm": float(opm) * 100.0 if (opm is not None and pd.notna(opm)) else None,
-            "gm": float(gm) * 100.0 if (gm is not None and pd.notna(gm)) else None,
-        }
+        if rev is not None and pd.notna(rev) and float(rev) > 0:
+            fin_ccy = (info.get("financialCurrency") or info.get("currency") or "USD").strip()
+            opm = info.get("operatingMargins")
+            gm = info.get("grossMargins")
+            mcap = info.get("marketCap")
+            trade_ccy = (info.get("currency") or "USD").strip()
+            disp_name = kr_nm or info.get("shortName") or info.get("longName") or tk
+            return {
+                "ticker": tk,
+                "name": disp_name,
+                "rev_raw": float(rev),
+                "fin_ccy": fin_ccy,
+                "mcap_raw": float(mcap) if (mcap is not None and pd.notna(mcap)) else None,
+                "trade_ccy": trade_ccy,
+                "opm": float(opm) * 100.0 if (opm is not None and pd.notna(opm)) else None,
+                "gm": float(gm) * 100.0 if (gm is not None and pd.notna(gm)) else None,
+            }
     except Exception:
-        return None
+        pass
+
+    # 2순위 폴백: 네이버 금융 국내/해외 공식 API (클라우드 IP 차단 없음)
+    try:
+        m_kr = re.fullmatch(r"(\d{6})\.(KS|KQ)", tk.upper())
+        fb = fetch_naver_kr_full_fallback(m_kr.group(1)) if m_kr else fetch_naver_world_fallback(tk)
+        finfo = fb.get("info") or {}
+        rev = finfo.get("totalRevenue")
+        if rev is not None and pd.notna(rev) and float(rev) > 0:
+            fin_ccy = (finfo.get("financialCurrency") or finfo.get("currency") or ("KRW" if m_kr else "USD")).strip()
+            opm = finfo.get("operatingMargins")
+            mcap = finfo.get("marketCap")
+            disp_name = kr_nm or finfo.get("krName") or finfo.get("shortName") or tk
+            return {
+                "ticker": tk,
+                "name": disp_name,
+                "rev_raw": float(rev),
+                "fin_ccy": fin_ccy,
+                "mcap_raw": float(mcap) if (mcap is not None and pd.notna(mcap)) else None,
+                "trade_ccy": fin_ccy,
+                "opm": float(opm) * 100.0 if (opm is not None and pd.notna(opm)) else None,
+                "gm": None,
+            }
+    except Exception:
+        pass
+    return None
 
 
 def compute_peer_market_share(

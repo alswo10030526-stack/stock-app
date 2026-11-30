@@ -15,6 +15,12 @@ import streamlit as st
 import yfinance as yf
 
 from experts_engine import EXPERT_GROUPS, GROUP_DESCRIPTIONS, evaluate_all_experts
+from free_data_providers import (
+    fetch_naver_kr_full_fallback,
+    fetch_naver_world_fallback,
+    fetch_sec_edgar_financials,
+    fetch_sec_ticker_cik_map,
+)
 from market_insights import (
     CURATED_MARKET_SHARES,
     build_3y_forecast,
@@ -999,6 +1005,102 @@ def fetch_stock_bundle(ticker: str) -> dict:
 fetch_stock_bundle.clear = _fetch_stock_bundle_cached.clear
 
 
+@st.cache_data(ttl=86400, show_spinner=False)
+def get_cached_sec_cik_map() -> dict[str, str]:
+    try:
+        return fetch_sec_ticker_cik_map()
+    except Exception:
+        return {}
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def get_cached_naver_world_fallback(ticker: str) -> dict:
+    return fetch_naver_world_fallback(ticker)
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def get_cached_naver_kr_full_fallback(code6: str) -> dict:
+    return fetch_naver_kr_full_fallback(code6)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_cached_sec_edgar_financials(ticker: str) -> dict:
+    cik_map = get_cached_sec_cik_map()
+    return fetch_sec_edgar_financials(ticker, cik_map)
+
+
+def enrich_bundle_with_free_apis(ticker: str, bundle: dict, kr_code6: str | None) -> tuple[dict, list[str]]:
+    """Yahoo Finance 데이터가 누락·제한된 경우 네이버 금융(국내/해외) + 미국 SEC EDGAR 공식 무료 API로 자동 보완"""
+    merged = dict(bundle)
+    info = dict(bundle.get("info") or {})
+    sources: list[str] = []
+
+    yahoo_had_info = bool(info.get("shortName") or info.get("longName"))
+    yahoo_had_fin = not bundle["financials"].empty
+    if yahoo_had_info or yahoo_had_fin or not bundle["hist_1y"].empty:
+        sources.append("Yahoo Finance")
+
+    def _fill_info(src_info: dict):
+        for k, v in (src_info or {}).items():
+            if v is None or v == "":
+                continue
+            # 공식 한국어 기업 개요(koreanSummary)는 항상 우선 보존
+            if k == "koreanSummary":
+                info["koreanSummary"] = v
+                if not info.get("longBusinessSummary"):
+                    info["longBusinessSummary"] = v
+            elif k not in info or info.get(k) in (None, "", 0):
+                info[k] = v
+
+    if kr_code6:
+        kr_fb = get_cached_naver_kr_full_fallback(kr_code6)
+        if kr_fb.get("ok"):
+            sources.append("네이버 금융")
+            _fill_info(kr_fb.get("info") or {})
+            if merged["financials"].empty and not kr_fb["financials"].empty:
+                merged["financials"] = kr_fb["financials"]
+            if merged["balance_sheet"].empty and not kr_fb["balance_sheet"].empty:
+                merged["balance_sheet"] = kr_fb["balance_sheet"]
+            if merged["hist_1y"].empty and not kr_fb["hist_1y"].empty:
+                merged["hist_1y"] = kr_fb["hist_1y"]
+    else:
+        # 해외 종목: 네이버 해외주식(한글 기업개요·시세·시총·컨센서스·1년차트·연간실적)
+        world_fb = get_cached_naver_world_fallback(ticker)
+        if world_fb.get("ok"):
+            sources.append("네이버 해외주식")
+            _fill_info(world_fb.get("info") or {})
+            if merged["hist_1y"].empty and not world_fb["hist_1y"].empty:
+                merged["hist_1y"] = world_fb["hist_1y"]
+
+        # 미국 종목 재무제표 누락 시 SEC EDGAR 공식 10-K XBRL 공시로 완전 복원
+        need_sec = (
+            merged["financials"].empty
+            or merged["balance_sheet"].empty
+            or merged["cashflow"].empty
+        )
+        if need_sec and not re.search(r"\.(KS|KQ|T|HK|L|PA|DE|TW|SS|SZ)$", ticker.upper()):
+            sec_fb = get_cached_sec_edgar_financials(ticker)
+            if sec_fb.get("ok"):
+                sources.append("미국 SEC EDGAR 공시")
+                if merged["financials"].empty and not sec_fb["financials"].empty:
+                    merged["financials"] = sec_fb["financials"]
+                if merged["balance_sheet"].empty and not sec_fb["balance_sheet"].empty:
+                    merged["balance_sheet"] = sec_fb["balance_sheet"]
+                if merged["cashflow"].empty and not sec_fb["cashflow"].empty:
+                    merged["cashflow"] = sec_fb["cashflow"]
+
+        # SEC에도 없는 비미국 해외주(일본·홍콩 등)는 네이버 해외 연간실적 반영
+        if merged["financials"].empty and world_fb.get("ok") and not world_fb["financials"].empty:
+            merged["financials"] = world_fb["financials"]
+
+    if kr_code6 and not info.get("currency"):
+        info["currency"] = "KRW"
+        info["financialCurrency"] = "KRW"
+
+    merged["info"] = info
+    return merged, sources
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def get_cached_fx_rates_to_usd() -> dict[str, float]:
     return fetch_fx_rates_to_usd()
@@ -1418,7 +1520,7 @@ def analyze_financials(bundle: dict, naver_bundle: dict | None = None) -> tuple[
         div_source = "trailingAnnualDividendYield"
 
     dte_debt = (latest_debt / latest_eq * 100.0) if (latest_debt is not None and latest_eq and latest_eq > 0) else info.get("debtToEquity")
-    dte_liab = (latest_liab / latest_eq * 100.0) if (latest_liab is not None and latest_eq and latest_eq > 0) else None
+    dte_liab = (latest_liab / latest_eq * 100.0) if (latest_liab is not None and latest_eq and latest_eq > 0) else info.get("naverDebtRatio")
     curr_r = (latest_curr_a / latest_curr_l) if (latest_curr_a is not None and latest_curr_l and latest_curr_l > 0) else info.get("currentRatio")
 
     pe_calc = (mcap / ttm_ni) if (same_ccy and mcap and ttm_ni and ttm_ni > 0) else None
@@ -2304,9 +2406,10 @@ ticker, resolved_kr_name = resolve_user_query(raw_query)
 if ticker:
     kr_code6 = extract_kr_code6(ticker)
 
-    with st.spinner(f"{resolved_kr_name or ticker} 최신 주가 · 재무제표 · 증권사별 목표주가를 불러오는 중..."):
+    with st.spinner(f"{resolved_kr_name or ticker} 최신 주가 · 재무제표 · 기업 개요 · 목표주가를 불러오는 중..."):
         bundle = fetch_stock_bundle(ticker)
         naver_bundle = fetch_naver_kr_bundle(kr_code6) if kr_code6 else None
+        bundle, data_sources = enrich_bundle_with_free_apis(ticker, bundle, kr_code6)
         info = dict(bundle["info"] or {})
 
         # 직접 입력 티커가 실패한 경우 영문 기업명 등 Yahoo 자동 검색으로 1회 자동 보정
@@ -2324,15 +2427,16 @@ if ticker:
                 kr_code6 = extract_kr_code6(ticker)
                 bundle = fetch_stock_bundle(ticker)
                 naver_bundle = fetch_naver_kr_bundle(kr_code6) if kr_code6 else None
+                bundle, data_sources = enrich_bundle_with_free_apis(ticker, bundle, kr_code6)
                 info = dict(bundle["info"] or {})
 
-        if kr_code6 and not info.get("currency"):
-            info["currency"] = "KRW"
+        if not resolved_kr_name and info.get("krName"):
+            resolved_kr_name = info["krName"]
         bundle_for_analysis = dict(bundle, info=info)
 
-    has_yahoo_full_info = bool(info.get("shortName") or info.get("longName"))
-    has_yahoo_any = bool(
-        has_yahoo_full_info
+    has_full_profile = bool(info.get("shortName") or info.get("longName") or info.get("koreanSummary"))
+    has_any_core = bool(
+        has_full_profile
         or info.get("currentPrice")
         or info.get("regularMarketPrice")
         or not bundle["hist_1y"].empty
@@ -2347,31 +2451,22 @@ if ticker:
         )
     )
 
-    if not has_yahoo_any and not has_naver_any:
+    if not has_any_core and not has_naver_any:
         err_msg = str(bundle.get("error") or "")
-        if "429" in err_msg or "Too Many Requests" in err_msg or "Rate" in err_msg:
-            st.error(
-                f"'{raw_query}' 데이터를 불러오는 중 Yahoo Finance 서버의 일시적 요청 제한(429)이 발생했습니다. "
-                "잠시 후 아래 버튼을 눌러 다시 시도해 주세요."
-            )
-        else:
-            st.error(
-                f"'{raw_query}' 종목을 찾을 수 없거나 일시적으로 데이터를 불러오지 못했습니다. "
-                "한글 종목명(예: SK하이닉스, 현대차, 기아) 또는 영문 티커(예: NVDA, MSFT, 7203.T)로 다시 시도해 주세요."
-            )
+        st.error(
+            f"'{raw_query}' 종목을 찾을 수 없거나 일시적으로 데이터를 불러오지 못했습니다. "
+            "한글 종목명(예: SK하이닉스, 알트리아, 엔비디아) 또는 영문 티커(예: MO, NVDA, MSFT, 7203.T)로 다시 시도해 주세요."
+        )
         if err_msg:
             st.caption(f"참고 오류 내용: {err_msg[:200]}")
         if st.button("🔄 다시 시도", key=f"retry_{ticker}"):
             fetch_stock_bundle.clear()
             fetch_naver_kr_bundle.clear()
+            get_cached_naver_world_fallback.clear()
+            get_cached_naver_kr_full_fallback.clear()
+            get_cached_sec_edgar_financials.clear()
             st.rerun()
     else:
-        if not has_yahoo_full_info:
-            st.warning(
-                "Yahoo Finance 상세 데이터 요청이 일시적으로 지연·제한되어 현재 조회 가능한 정보(네이버 금융·시세 등)를 우선 표시합니다. "
-                "잠시 후 우측의 **'🔄 지금 최신화'**를 누르면 전체 재무 데이터가 다시 불러와집니다."
-            )
-
         metrics, trend_df, raw_audit = analyze_financials(bundle_for_analysis, naver_bundle=naver_bundle)
         all_results = evaluate_all_experts(metrics, use_ttm=use_ttm)
         moat = evaluate_monopoly_power(metrics)
@@ -2424,13 +2519,17 @@ if ticker:
             if st.button("🔄 지금 최신화", width="stretch", help="캐시를 비우고 최신 주가·실적·증권사 목표주가를 지금 즉시 다시 불러옵니다."):
                 fetch_stock_bundle.clear()
                 fetch_naver_kr_bundle.clear()
+                get_cached_naver_world_fallback.clear()
+                get_cached_naver_kr_full_fallback.clear()
+                get_cached_sec_edgar_financials.clear()
                 fetch_peer_snapshot.clear()
                 get_cached_peer_market_share.clear()
                 st.rerun()
 
         fetched_at = bundle.get("fetched_at", "-")
+        src_txt = " · ".join(dict.fromkeys(data_sources)) if data_sources else "무료 금융 API"
         st.caption(
-            f"🕒 최신화: {fetched_at} (10분마다 자동 갱신)  |  "
+            f"🕒 최신화: {fetched_at}  |  🔗 연동 출처: {src_txt}  |  "
             f"📅 연간 결산: {metrics['annual_range']}  |  "
             f"최신 TTM: {metrics['ttm_range']}  |  "
             f"재무상태표: {metrics['bs_date']} ({metrics['fin_currency']})"
@@ -2745,15 +2844,21 @@ if ticker:
             with prof_r:
                 with st.container(border=True):
                     st.markdown("#### 📖 뭐하는 회사인가요? (비즈니스 모델)")
+                    kr_official_summary = info.get("koreanSummary") or ""
                     raw_summary = info.get("longBusinessSummary") or ""
-                    if raw_summary:
+                    if kr_official_summary:
+                        st.write(kr_official_summary)
+                        if raw_summary and raw_summary.strip() != kr_official_summary.strip():
+                            with st.expander("Yahoo 영문 원문 보기"):
+                                st.caption(raw_summary)
+                    elif raw_summary:
                         ko_summary, is_translated = translate_to_korean(raw_summary)
                         st.write(ko_summary)
                         if is_translated:
                             with st.expander("영어 원문 보기"):
                                 st.caption(raw_summary)
                     else:
-                        st.info("무료 Yahoo Finance에 이 종목의 상세 사업 설명이 등록되어 있지 않습니다.")
+                        st.info("이 종목의 상세 사업 설명이 무료 데이터에 등록되어 있지 않습니다.")
 
             st.divider()
 
