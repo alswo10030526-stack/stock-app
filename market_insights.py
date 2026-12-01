@@ -47,17 +47,34 @@ FX_YAHOO_PAIRS: dict[str, tuple[str, bool]] = {
 
 def fetch_fx_rates_to_usd() -> dict[str, float]:
     rates = dict(FALLBACK_FX_TO_USD)
-    for ccy, (pair, invert) in FX_YAHOO_PAIRS.items():
+
+    def _one(ccy_pair: tuple[str, tuple[str, bool]]) -> tuple[str, float | None]:
+        ccy, (pair, invert) = ccy_pair
+        px = None
         try:
-            fi = yf.Ticker(pair).fast_info
-            px = fi.get("last_price") if hasattr(fi, "get") else getattr(fi, "last_price", None)
-            if px and float(px) > 0:
-                val = float(px)
-                rates[ccy] = (1.0 / val) if invert else val
-                if ccy == "GBP":
-                    rates["GBp"] = rates["GBP"] / 100.0
+            tk = yf.Ticker(pair)
+            h = tk.history(period="5d")
+            if isinstance(h, pd.DataFrame) and not h.empty and "Close" in h.columns:
+                closes = h["Close"].dropna()
+                if not closes.empty:
+                    px = float(closes.iloc[-1])
+            if not px or px <= 0:
+                fi = tk.fast_info
+                val = fi.get("last_price") if hasattr(fi, "get") else getattr(fi, "last_price", None)
+                if val and float(val) > 0:
+                    px = float(val)
         except Exception:
             pass
+        if px and px > 0:
+            return ccy, ((1.0 / px) if invert else px)
+        return ccy, None
+
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        for ccy, rate in ex.map(_one, FX_YAHOO_PAIRS.items()):
+            if rate is not None:
+                rates[ccy] = rate
+                if ccy == "GBP":
+                    rates["GBp"] = rate / 100.0
     return rates
 
 
@@ -646,6 +663,15 @@ def build_3y_forecast(
 
     # ── 1순위: 국내 종목 네이버 금융 공식 증권사 컨센서스(매출·영업이익 직접 제공) ──
     if fin_ccy == "KRW" and naver_finance_df is not None and not naver_finance_df.empty and "결산기간" in naver_finance_df.columns:
+        # 은행/금융주는 Yahoo 손익계산서에 Operating Income이 없어 base_op가 비어있을 수 있으므로 네이버 최근 실적 행에서 보완
+        if base_op is None:
+            act_rows = naver_finance_df[~naver_finance_df["결산기간"].astype(str).str.contains("예상", na=False)]
+            for _, ar in act_rows.iloc[::-1].iterrows():
+                ov_act = _parse_kr_eok_num(ar.get("영업이익"))
+                if ov_act is not None:
+                    base_op = ov_act
+                    break
+
         cns_rows = naver_finance_df[naver_finance_df["결산기간"].astype(str).str.contains("예상", na=False)]
         parsed_cns = []
         for _, r in cns_rows.iterrows():

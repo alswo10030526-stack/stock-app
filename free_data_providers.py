@@ -479,7 +479,8 @@ def fetch_sec_ticker_cik_map() -> dict[str, str]:
 
 
 def _extract_sec_annual_series(us_gaap: dict, tags: list[str], is_duration: bool = True) -> dict[str, float]:
-    """SEC XBRL us-gaap에서 최근 5개년 10-K 연간 수치 추출 (날짜 YYYY-MM-DD -> float)"""
+    """SEC XBRL us-gaap에서 최근 5개년 10-K 연간 수치 추출 (여러 태그 중 최신 날짜까지 통합)"""
+    merged: dict[str, tuple[str, float]] = {}
     for tag in tags:
         node = us_gaap.get(tag)
         if not node:
@@ -489,7 +490,6 @@ def _extract_sec_annual_series(us_gaap: dict, tags: list[str], is_duration: bool
         if not entries:
             continue
 
-        by_end: dict[str, tuple[str, float]] = {}
         for e in entries:
             form = str(e.get("form") or "").upper()
             if form not in ("10-K", "10-K/A", "20-F", "20-F/A"):
@@ -511,13 +511,17 @@ def _extract_sec_annual_series(us_gaap: dict, tags: list[str], is_duration: bool
                 except Exception:
                     continue
 
-            prev = by_end.get(end)
+            prev = merged.get(end)
             if prev is None or filed >= prev[0]:
-                by_end[end] = (filed, float(val))
+                merged[end] = (filed, float(val))
 
-        if by_end:
-            sorted_dates = sorted(by_end.keys())[-5:]
-            return {dt: by_end[dt][1] for dt in sorted_dates}
+        # 첫 태그에서 최근 연도까지 충분히 나왔으면(3개년+) 조기 종료, 아니면 다음 태그 보완
+        if len(merged) >= 4:
+            break
+
+    if merged:
+        sorted_dates = sorted(merged.keys())[-5:]
+        return {dt: merged[dt][1] for dt in sorted_dates}
     return {}
 
 
@@ -589,6 +593,8 @@ def fetch_sec_edgar_financials(ticker: str, cik_map: dict[str, str]) -> dict:
                 "PaymentsToAcquirePropertyPlantAndEquipment",
                 "PaymentsToAcquirePropertyAndEquipmentAndIntangibleAssets",
                 "PaymentsToAcquireProductiveAssets",
+                "PaymentsToAcquireRealEstate",
+                "PaymentsToAcquireAndDevelopRealEstate",
                 "CapitalExpendituresIncurredButNotYetPaid",
             ],
         }
@@ -655,3 +661,106 @@ def fetch_sec_edgar_financials(ticker: str, cik_map: dict[str, str]) -> dict:
         pass
 
     return out
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 4. 실시간 자동완성 종목 추천 (예: "엔비" -> 엔비디아(NVDA), "삼전" -> 삼성전자 등)
+# ─────────────────────────────────────────────────────────────────────────────
+def search_live_suggestions(
+    query: str,
+    kr_catalog: list[tuple[str, str, list[str]]],
+    global_catalog: list[tuple[str, str, list[str]]],
+    limit: int = 6,
+) -> list[dict]:
+    """사용자 입력 일부('엔비', '삼성', 'ALTR', 'MO')만으로 클릭 가능한 추천 종목 리스트 반환"""
+    q = (query or "").strip()
+    if not q:
+        return []
+
+    norm = q.replace(" ", "").upper()
+    results: list[dict] = []
+    seen_tickers: set[str] = set()
+
+    def _add(ticker: str, name: str, market: str):
+        tk = ticker.strip().upper()
+        if not tk or tk in seen_tickers:
+            return
+        seen_tickers.add(tk)
+        results.append({"ticker": tk, "name": name.strip() or tk, "market": market})
+
+    # 1) 내장 카탈로그 즉시 일치 (정확일치 > 접두사일치 > 부분일치 순으로 정렬해 'KB'가 'BRK-B'보다 우선)
+    local_hits: list[tuple[int, int, str, str, str]] = []
+    for idx, (tkr, disp, aliases) in enumerate(list(global_catalog) + list(kr_catalog)):
+        market = "국내" if (tkr.endswith(".KS") or tkr.endswith(".KQ")) else "글로벌"
+        haystacks = [tkr.upper(), tkr.split(".")[0].upper(), disp.replace(" ", "").upper()] + [
+            a.replace(" ", "").upper() for a in aliases
+        ]
+        tier = None
+        if any(norm == h for h in haystacks):
+            tier = 0
+        elif any(h.startswith(norm) for h in haystacks):
+            tier = 1
+        elif any(norm in h for h in haystacks):
+            tier = 2
+        if tier is not None:
+            local_hits.append((tier, idx, tkr, disp, market))
+
+    local_hits.sort(key=lambda x: (x[0], x[1]))
+    for _, _, tkr, disp, market in local_hits:
+        _add(tkr, disp, market)
+        if len(results) >= limit:
+            return results
+
+    # 2) 네이버 국내+해외 통합 자동완성 API (한글/영문/코드 실시간 조회)
+    try:
+        qs = urllib.parse.urlencode({"q": q, "target": "stock,worldstock"})
+        data = _get_json(f"https://ac.stock.naver.com/ac?{qs}", NAVER_HEADERS, timeout=3.5)
+        for item in (data.get("items") or []):
+            code = str(item.get("code") or "").strip()
+            rc = str(item.get("reutersCode") or "").strip()
+            nm = str(item.get("name") or "").strip()
+            nation = str(item.get("nationCode") or "").strip().upper()
+            type_code = str(item.get("typeCode") or "").strip().upper()
+            type_name = str(item.get("typeName") or "").strip()
+
+            tkr = None
+            market = type_name or nation or "해외"
+            if nation == "KOR" or re.fullmatch(r"\d{6}", code):
+                if re.fullmatch(r"\d{6}", code):
+                    suffix = ".KQ" if ("KOSDAQ" in type_code or "코스닥" in type_name) else ".KS"
+                    tkr = f"{code}{suffix}"
+                    market = "코스닥" if suffix == ".KQ" else "코스피"
+            elif nation == "USA" and code:
+                tkr = re.sub(r"[\s.]+", "-", code.upper())
+                market = "미국"
+            elif rc and re.search(r"\.(T|HK|L|PA|DE|TW|TO|AX|SW|SS|SZ)$", rc.upper()):
+                tkr = rc.upper()
+                market = nation or "글로벌"
+            elif code:
+                tkr = code.upper()
+
+            if tkr:
+                _add(tkr, nm or tkr, market)
+                if len(results) >= limit:
+                    return results
+    except Exception:
+        pass
+
+    # 3) 영문 입력 시 Yahoo Search 보조
+    if len(results) < limit and not any("가" <= ch <= "힣" for ch in q) and len(norm) >= 2:
+        try:
+            qs = urllib.parse.urlencode({"q": q, "quotesCount": 6, "newsCount": 0})
+            data = _get_json(f"https://query1.finance.yahoo.com/v1/finance/search?{qs}", NAVER_HEADERS, timeout=3.5)
+            for item in (data.get("quotes") or []):
+                sym = str(item.get("symbol") or "").strip().upper()
+                qtype = str(item.get("quoteType") or "").strip().upper()
+                if sym and qtype in ("EQUITY", "ETF"):
+                    nm = str(item.get("shortname") or item.get("longname") or sym).strip()
+                    _add(sym, nm, str(item.get("exchDisp") or "글로벌"))
+                    if len(results) >= limit:
+                        return results
+        except Exception:
+            pass
+
+    return results
+
