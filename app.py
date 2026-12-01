@@ -3,8 +3,11 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 import html as html_lib
+import importlib
 import json
+import os
 import re
+import sys
 import time
 import urllib.parse
 import urllib.request
@@ -13,6 +16,36 @@ import altair as alt
 import pandas as pd
 import streamlit as st
 import yfinance as yf
+
+
+def _reload_stale_local_modules() -> None:
+    """Streamlit Cloud 핫리로드 시 변경된 보조 .py 모듈이 구버전 캐시로 남아 ImportError가 나는 현상 방지"""
+    local_names = (
+        "experts_engine",
+        "free_data_providers",
+        "leading_indicators",
+        "market_insights",
+        "decision_engine",
+        "quant_engine",
+    )
+    for name in local_names:
+        mod = sys.modules.get(name)
+        if mod is None:
+            continue
+        mod_file = getattr(mod, "__file__", None)
+        if not mod_file or not os.path.exists(mod_file):
+            continue
+        try:
+            cur_mtime = os.path.getmtime(mod_file)
+            prev_mtime = getattr(mod, "__agy_loaded_mtime__", None)
+            if prev_mtime is None or cur_mtime > prev_mtime:
+                reloaded = importlib.reload(mod)
+                setattr(reloaded, "__agy_loaded_mtime__", cur_mtime)
+        except Exception:
+            pass
+
+
+_reload_stale_local_modules()
 
 from experts_engine import EXPERT_GROUPS, GROUP_DESCRIPTIONS, evaluate_all_experts
 from free_data_providers import (
