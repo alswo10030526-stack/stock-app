@@ -82,6 +82,15 @@ from quant_engine import (
     compute_quant_price_stats,
 )
 
+for _mname in ("experts_engine", "free_data_providers", "leading_indicators", "market_insights", "decision_engine", "quant_engine"):
+    _mobj = sys.modules.get(_mname)
+    _mfile = getattr(_mobj, "__file__", None) if _mobj is not None else None
+    if _mobj is not None and _mfile and os.path.exists(_mfile) and getattr(_mobj, "__agy_loaded_mtime__", None) is None:
+        try:
+            setattr(_mobj, "__agy_loaded_mtime__", os.path.getmtime(_mfile))
+        except Exception:
+            pass
+
 st.set_page_config(
     page_title="글로벌 투자 대가 · 퀀트 종목 분석기",
     page_icon="📊",
@@ -2715,9 +2724,16 @@ def _on_pick_suggestion(tkr: str, disp_name: str):
     st.session_state._trigger_app_rerun = True
 
 
+def _rerun_full_app() -> None:
+    try:
+        st.rerun(scope="app")
+    except TypeError:
+        st.rerun()
+
+
 def _render_live_search_section():
     if st.session_state.pop("_trigger_app_rerun", False):
-        st.rerun()
+        _rerun_full_app()
 
     sc_l, sc_r = st.columns([4.2, 1.0], vertical_alignment="bottom")
     with sc_l:
@@ -2728,7 +2744,7 @@ def _render_live_search_section():
         }
         try:
             typed = st.text_input(**ti_kwargs, type="search", live="300ms")
-        except TypeError:
+        except Exception:
             typed = st.text_input(**ti_kwargs)
     with sc_r:
         run_search_clicked = st.button("🔍 분석", width="stretch", type="primary")
@@ -2745,11 +2761,11 @@ def _render_live_search_section():
     if run_search_clicked and typed_clean:
         st.session_state.active_query = typed_clean
         st.session_state.last_typed_applied = typed_clean
-        st.rerun()
+        _rerun_full_app()
     elif exact_hit and typed_clean != st.session_state.last_typed_applied:
         st.session_state.active_query = typed_clean
         st.session_state.last_typed_applied = typed_clean
-        st.rerun()
+        _rerun_full_app()
 
     # 입력값이 있을 때 아래에 바로 클릭 가능한 자동완성 추천 버튼 표시
     if typed_clean and len(typed_clean) >= 1:
@@ -2921,6 +2937,15 @@ if ticker:
             naver_finance_df=naver_fin_df,
         )
         tech_signals = compute_technical_signals(bundle["hist_1y"])
+        # Yahoo 차단 시 국내 금융·은행·리츠 종목의 sector가 비어 Altman Z/적정가 오판이 나는 것을 방지
+        if (not sector or sector == "업종 정보 없음") and display_name:
+            if any(k in display_name for k in ("금융", "은행", "지주", "증권", "보험", "생명", "화재", "카드", "캐피탈")):
+                sector = "Financial Services"
+                industry = industry or "Banks"
+            elif any(k in display_name for k in ("리츠", "리얼티", "REIT")):
+                sector = "Real Estate"
+                industry = industry or "REIT"
+
         fair_val = compute_fair_value_band(metrics, info, forecast=forecast, sector=sector, industry=industry)
         eps_rev = analyze_eps_revisions(
             bundle.get("eps_trend"),
@@ -3267,6 +3292,12 @@ if ticker:
                         st.metric("소르티노 비율 (Sortino)", f"{quant_p['sortino']:.2f}", "하락 변동성 대비 수익", delta_color="off", border=True)
                         st.metric("연환산 변동성", f"{quant_p['ann_vol_pct']:.1f}%", f"12M-1M 모멘텀 {quant_p['mom_12_1']:+.1f}%", delta_color="off", border=True)
                         st.metric("1년 최대낙폭 (MDD)", f"{quant_p['mdd_pct']:.1f}%", f"95% 일간 VaR {quant_p['var_95']:.2f}%", delta_color="off", border=True)
+                else:
+                    q1, q2, q3, q4 = st.columns(4)
+                    q1.metric("샤프 비율 (Sharpe)", f"{quant_p['sharpe']:.2f}")
+                    q2.metric("소르티노 비율 (Sortino)", f"{quant_p['sortino']:.2f}")
+                    q3.metric("연환산 변동성", f"{quant_p['ann_vol_pct']:.1f}%")
+                    q4.metric("1년 최대낙폭 (MDD)", f"{quant_p['mdd_pct']:.1f}%")
                 st.caption(
                     f"📌 **꼬리 리스크 해석:** 하루 최악의 5% 급락일(95% VaR) 예상 손실폭은 **`{quant_p['var_95']:.2f}%`**, "
                     f"극단적 폭락 평균(CVaR)은 **`{quant_p['cvar_95']:.2f}%`**, 일간 상승 승률은 **`{quant_p['win_rate']:.1f}%`**입니다."
@@ -3286,6 +3317,12 @@ if ticker:
                         st.metric("중기 추세(60/120)", f"{quant_p['bt_qm_ret']:+.1f}%", f"MDD {quant_p['bt_qm_mdd']:.1f}% · 매매 {quant_p['bt_trades_mid']}회", delta_color="off", border=True)
                         st.metric("단순 보유 (B&H)", f"{quant_p['bt_bh_ret']:+.1f}%", f"MDD {quant_p['bt_bh_mdd']:.1f}%", delta_color="off", border=True)
                         st.metric("현재 퀀트 시그널", quant_p["curr_signal"].split(" (")[0], "익일 기준 적용", delta_color="off", border=True)
+                else:
+                    b1, b2, b3, b4 = st.columns(4)
+                    b1.metric("단기 추세(20/60)", f"{quant_p['bt_qt_ret']:+.1f}%")
+                    b2.metric("중기 추세(60/120)", f"{quant_p['bt_qm_ret']:+.1f}%")
+                    b3.metric("단순 보유 (B&H)", f"{quant_p['bt_bh_ret']:+.1f}%")
+                    b4.metric("현재 퀀트 시그널", quant_p["curr_signal"].split(" (")[0])
                 c_bt = make_backtest_chart(quant_p["bt_chart_df"])
                 if c_bt is not None:
                     st.altair_chart(c_bt, width="stretch")
@@ -3332,6 +3369,12 @@ if ticker:
                             st.metric("권장 1차 손절가 (2×ATR)", format_price_val(quant_p["stop_loss_2atr"], ccy), f"2차(3×ATR) {format_price_val(quant_p['stop_loss_3atr'], ccy)}", delta_color="off", border=True)
                             st.metric("권장 익절가 (손익비 1:2)", format_price_val(quant_p["take_profit_2r"], ccy), f"1:3 목표 {format_price_val(quant_p['take_profit_3r'], ccy)}", delta_color="off", border=True)
                             st.metric("권장 매수 수량 · 금액", f"{rec_shares:,}주", f"약 {format_price_val(rec_shares * quant_p['price'], ccy)}", delta_color="off", border=True)
+                    else:
+                        a1, a2, a3, a4 = st.columns(4)
+                        a1.metric("14일 ATR", format_price_val(atr_v, ccy))
+                        a2.metric("1차 손절가 (2×ATR)", format_price_val(quant_p["stop_loss_2atr"], ccy))
+                        a3.metric("권장 익절가 (1:2)", format_price_val(quant_p["take_profit_2r"], ccy))
+                        a4.metric("권장 수량", f"{rec_shares:,}주")
                     st.caption(
                         f"💡 1차 손절가 도달 시 최대 손실이 계좌의 **{risk_pct:.1f}%({format_price_val(max_loss_amt, ccy)})**를 넘지 않으면서, "
                         f"변동성 타겟팅 한도(**최대 {quant_p['vol_target_weight']}%**) 이내로 자동 계산된 퀀트 포지션 규모입니다."
@@ -3405,6 +3448,12 @@ if ticker:
                                 st.metric("기관 최근 5일", f"{kr_supply['organ_5d']:+,d}주", border=True)
                                 st.metric(f"외국인 {kr_supply['days']}일 누적", f"{kr_supply['foreign_sum']:+,d}주", border=True)
                                 st.metric(f"기관 {kr_supply['days']}일 누적", f"{kr_supply['organ_sum']:+,d}주", border=True)
+                        else:
+                            k1, k2, k3, k4 = st.columns(4)
+                            k1.metric("외국인 최근 5일", f"{kr_supply['foreign_5d']:+,d}주")
+                            k2.metric("기관 최근 5일", f"{kr_supply['organ_5d']:+,d}주")
+                            k3.metric(f"외국인 {kr_supply['days']}일 누적", f"{kr_supply['foreign_sum']:+,d}주")
+                            k4.metric(f"기관 {kr_supply['days']}일 누적", f"{kr_supply['organ_sum']:+,d}주")
                         c_sup = make_kr_supply_chart(kr_supply["df"])
                         if c_sup is not None:
                             st.altair_chart(c_sup, width="stretch")
@@ -3448,6 +3497,12 @@ if ticker:
                             st.metric("장기 추세", tech_signals["trend_badge"].split(" (")[0], f"200일선 대비 {tech_signals['dist_ma200']:+.1f}%" if tech_signals["dist_ma200"] is not None else None, delta_color="off", border=True)
                             st.metric("20일선 이격도", f"{tech_signals['dist_ma20']:+.1f}%" if tech_signals["dist_ma20"] is not None else "-", border=True)
                             st.metric("최근 거래량 강도", f"{tech_signals['vol_ratio']:.2f}배" if tech_signals["vol_ratio"] is not None else "-", "5일 평균 / 20일 평균", delta_color="off", border=True)
+                    else:
+                        t1, t2, t3, t4 = st.columns(4)
+                        t1.metric("RSI (14일)", f"{tech_signals['rsi']:.1f}")
+                        t2.metric("장기 추세", tech_signals["trend_badge"].split(" (")[0])
+                        t3.metric("20일선 이격도", f"{tech_signals['dist_ma20']:+.1f}%" if tech_signals["dist_ma20"] is not None else "-")
+                        t4.metric("거래량 강도", f"{tech_signals['vol_ratio']:.2f}배" if tech_signals["vol_ratio"] is not None else "-")
                     c_price_lead = make_price_ma_chart(bundle["hist_1y"], ccy)
                     if c_price_lead is not None:
                         st.altair_chart(c_price_lead, width="stretch")
