@@ -77,9 +77,12 @@ from market_insights import (
 from decision_engine import build_buy_decision
 from quant_engine import (
     compute_altman_z_score,
+    compute_beginner_risk_simulation,
     compute_piotroski_f_score,
+    compute_portfolio_simulation,
     compute_quant_multifactor,
     compute_quant_price_stats,
+    compute_stock_defense_backtest,
 )
 
 for _mname in ("experts_engine", "free_data_providers", "leading_indicators", "market_insights", "decision_engine", "quant_engine"):
@@ -92,7 +95,7 @@ for _mname in ("experts_engine", "free_data_providers", "leading_indicators", "m
             pass
 
 st.set_page_config(
-    page_title="글로벌 투자 대가 · 퀀트 종목 분석기",
+    page_title="글로벌 투자 대가 · 백테스트 종목 분석기",
     page_icon="📊",
     layout="wide",
 )
@@ -1003,15 +1006,19 @@ def _fetch_stock_bundle_cached(ticker: str) -> dict:
         except Exception:
             return default
 
+    hist_long = pd.DataFrame()
     hist_1y = pd.DataFrame()
     for attempt in range(2):
         try:
             tk_obj = stock if attempt == 0 else _make_yf_ticker(ticker, fresh_cffi=True)
-            h = tk_obj.history(period="1y")
+            h = tk_obj.history(period="6y")
+            if not isinstance(h, pd.DataFrame) or h.empty:
+                h = tk_obj.history(period="1y")
             if isinstance(h, pd.DataFrame) and not h.empty:
                 if isinstance(h.columns, pd.MultiIndex):
                     h.columns = h.columns.get_level_values(0)
-                hist_1y = h
+                hist_long = h
+                hist_1y = h.tail(255)
                 break
         except Exception as exc:
             if not info_error:
@@ -1062,6 +1069,7 @@ def _fetch_stock_bundle_cached(ticker: str) -> dict:
         "q_balance_sheet": safe_df("quarterly_balance_sheet"),
         "q_cashflow": safe_df("quarterly_cashflow"),
         "hist_1y": hist_1y,
+        "hist_long": hist_long,
         "dividends": divs,
         "rec_summary": rec_summary,
         "upgrades_downgrades": upgrades_downgrades,
@@ -1094,6 +1102,7 @@ def fetch_stock_bundle(ticker: str) -> dict:
             "q_balance_sheet": pd.DataFrame(),
             "q_cashflow": pd.DataFrame(),
             "hist_1y": pd.DataFrame(),
+            "hist_long": pd.DataFrame(),
             "dividends": pd.Series(dtype=float),
             "rec_summary": pd.DataFrame(),
             "upgrades_downgrades": pd.DataFrame(),
@@ -1787,6 +1796,17 @@ def analyze_financials(bundle: dict, naver_bundle: dict | None = None) -> tuple[
         else None
     )
 
+    # 총주주환원율 (Shareholder Yield = 배당 + 순자사주매입, Boudoukh 2007 / Fama-French 2008)
+    buyback_yield_pct = None
+    shareholder_yield_pct = div_yield_pct
+    if same_ccy and mcap and mcap > 0 and isinstance(cf, pd.DataFrame) and not cf.empty:
+        bb_s = extract_dated_series(cf, ["Repurchase Of Capital Stock", "Common Stock Payments"])
+        if not bb_s.empty:
+            bb_amt = abs(float(bb_s.iloc[-1]))
+            if bb_amt > 0:
+                buyback_yield_pct = round((bb_amt / float(mcap)) * 100.0, 2)
+                shareholder_yield_pct = round((float(div_yield_pct or 0.0) + buyback_yield_pct), 2)
+
     beta_val = None
     try:
         raw_beta = info.get("beta")
@@ -1846,6 +1866,8 @@ def analyze_financials(bundle: dict, naver_bundle: dict | None = None) -> tuple[
         "fcf_yield": fcf_yield,
         "net_cash_ratio": net_cash_ratio,
         "div_yield_pct": div_yield_pct,
+        "buyback_yield_pct": buyback_yield_pct,
+        "shareholder_yield_pct": shareholder_yield_pct,
         "div_source": div_source,
         "drawdown_52w": drawdown_52w,
         "high_52w": high_52w,
@@ -1875,6 +1897,7 @@ def analyze_financials(bundle: dict, naver_bundle: dict | None = None) -> tuple[
         "영업현금흐름/총부채": format_pct(ocf_to_liab),
         "시장 민감도(Beta)": f"{beta_val:.2f}" if beta_val is not None else "-",
         "배당수익률 산출 기준": div_source,
+        "총주주환원율(배당+자사주매입)": f"{shareholder_yield_pct:.2f}%" if shareholder_yield_pct is not None else "-",
     }
     return metrics, trend_df, raw_audit
 
@@ -2678,11 +2701,89 @@ def make_market_share_bar_chart(share_df: pd.DataFrame):
     return (bars + labels).properties(title="글로벌 주요 경쟁사 대비 연매출(USD) 점유율 비교", height=chart_h)
 
 
+def make_5y_defense_chart(eq_df: pd.DataFrame, period_label: str):
+    if eq_df is None or eq_df.empty:
+        return None
+    val_cols = [c for c in eq_df.columns if c != "날짜"]
+    if not val_cols:
+        return None
+    melted = eq_df.melt(id_vars=["날짜"], value_vars=val_cols, var_name="전략", value_name="누적수익률(%)")
+    color_domain = [
+        "월간 매크로 비중방어",
+        "월간 200일선 방어",
+        "월간 60일선 방어",
+        "단순 보유 (B&H)",
+        "비교: S&P 500 지수",
+        "비교: 코스피 지수",
+        "내 종목 70% + 금·국채 30%",
+        "내 종목 100%",
+        "S&P 500 (SPY)",
+    ]
+    color_range = ["#10B981", "#2563EB", "#2563EB", "#94A3B8", "#F59E0B", "#F59E0B", "#10B981", "#2563EB", "#F59E0B"]
+    return (
+        alt.Chart(melted)
+        .mark_line(strokeWidth=2.3)
+        .encode(
+            x=alt.X("날짜:T", title=None, axis=alt.Axis(format="%Y-%m")),
+            y=alt.Y("누적수익률(%):Q", title="누적 수익률 (%)"),
+            color=alt.Color(
+                "전략:N",
+                scale=alt.Scale(domain=color_domain, range=color_range),
+                legend=alt.Legend(orient="top", title=None),
+            ),
+            tooltip=[
+                alt.Tooltip("날짜:T", title="날짜", format="%Y-%m-%d"),
+                alt.Tooltip("전략:N", title="전략"),
+                alt.Tooltip("누적수익률(%):Q", title="누적 수익률", format="+.1f"),
+            ],
+        )
+        .properties(title=f"5년 자본 방어 전략별 누적 수익률 ({period_label} · 수수료 0.2% 반영)", height=290)
+    )
+
+
+def make_5y_dd_chart(dd_df: pd.DataFrame):
+    if dd_df is None or dd_df.empty:
+        return None
+    val_cols = [c for c in dd_df.columns if c != "날짜"]
+    if not val_cols:
+        return None
+    melted = dd_df.melt(id_vars=["날짜"], value_vars=val_cols, var_name="전략", value_name="고점대비낙폭(%)")
+    color_domain = [
+        "월간 매크로 비중방어",
+        "월간 200일선 방어",
+        "월간 60일선 방어",
+        "단순 보유 (B&H)",
+        "내 종목 70% + 금·국채 30%",
+        "내 종목 100%",
+        "S&P 500 (SPY)",
+    ]
+    color_range = ["#10B981", "#2563EB", "#2563EB", "#EF4444", "#10B981", "#EF4444", "#F59E0B"]
+    return (
+        alt.Chart(melted)
+        .mark_line(strokeWidth=2.0)
+        .encode(
+            x=alt.X("날짜:T", title=None, axis=alt.Axis(format="%Y-%m")),
+            y=alt.Y("고점대비낙폭(%):Q", title="고점 대비 낙폭 (%)"),
+            color=alt.Color(
+                "전략:N",
+                scale=alt.Scale(domain=color_domain, range=color_range),
+                legend=alt.Legend(orient="top", title=None),
+            ),
+            tooltip=[
+                alt.Tooltip("날짜:T", title="날짜", format="%Y-%m-%d"),
+                alt.Tooltip("전략:N", title="전략"),
+                alt.Tooltip("고점대비낙폭(%):Q", title="낙폭", format=".1f"),
+            ],
+        )
+        .properties(title="5년 고점 대비 낙폭(MDD) 방어 비교 — 0%에 가까울수록 계좌 방어 우수", height=240)
+    )
+
+
 # ─────────────────────────────────────────────────────────────────────────────
-# 11. 메인 화면(UI) — 매크로 시장 날씨 · 실시간 자동완성 검색 · 5초 요약 · 5개 탭
+# 11. 메인 화면(UI) — 19년 검증 매크로 신호등 · 자동완성 검색 · 5대 관문 · 5년 백테스트
 # ─────────────────────────────────────────────────────────────────────────────
-st.title("글로벌 투자 대가 & 애널리스트 종목 분석기")
-st.caption("24인 대가·리스크 방어 · 선행지표·적정주가 · 글로벌 점유율 · 3년 전망 · 다종목 비교")
+st.title("글로벌 투자 대가 & 백테스트 종목 분석기")
+st.caption("19년 검증 매크로 비중 · 매수 5대 관문 · 5년 자본방어 백테스트 · 24인 대가 · 선행지표 · 다종목 비교")
 
 # 세션 상태 초기화
 if "active_query" not in st.session_state:
@@ -2694,26 +2795,109 @@ if "last_typed_applied" not in st.session_state:
 if "watchlist" not in st.session_state:
     st.session_state.watchlist = ["SK하이닉스", "삼성전자", "NVDA", "MO"]
 
-# ── 상단 1: 오늘의 매크로 시장 날씨 (오건영·하워드 막스식 거시 선행지표) ────
+# ── 상단 1: 오늘의 투자 실행 브리핑 (지수 vs 개별주 3초 판단판 — 상시 노출) ──
 macro = get_cached_macro_weather()
-with st.expander(f"🌍 오늘의 매크로 시장 날씨 — {macro['regime']}", expanded=False):
-    st.caption(macro["regime_desc"])
-    us10y_s = f"{macro['us10y']:.2f}%" if macro["us10y"] is not None else "-"
-    vix_s = f"{macro['vix']:.1f}" if macro["vix"] is not None else "-"
-    fx_s = f"{macro['usdkrw']:,.0f}원" if macro["usdkrw"] is not None else "-"
-    cr_s = f"{macro['credit_chg']:+.2f}%" if macro["credit_chg"] is not None else "-"
+idx_b = macro.get("index_briefing") or {}
+eq_w = macro.get("macro_equity_weight", 75)
+fg_tag = f" · 공포·탐욕 {macro['fg_score']:.0f}점" if macro.get("fg_score") is not None else ""
+
+with st.container(border=True):
+    fear_st_txt = idx_b.get("fear_stage") or ""
+    st.markdown(f"#### 🎯 오늘 주식 사도 될까? — **{macro['regime']}**{fg_tag}")
+    if fear_st_txt:
+        st.caption(f"🌡️ **19년 실증 공포 단계:** {fear_st_txt}")
+    if idx_b:
+        if hasattr(st, "grid"):
+            with st.grid(3, min_column_width=195, gap="small"):
+                with st.container(border=True, height="stretch"):
+                    st.markdown("**🇺🇸 미국 지수 ETF** (`S&P 500 · 나스닥`)")
+                    st.markdown(f"**{idx_b['us_status']}**")
+                    st.caption(f"19년 실증: `{idx_b['us_win3y']}`")
+                    st.markdown(f"- {idx_b['us_dca']}\n- {idx_b['us_lump']}")
+                with st.container(border=True, height="stretch"):
+                    st.markdown("**🇰🇷 한국 지수 ETF** (`코스피 200`)")
+                    st.markdown(f"**{idx_b['kr_status']}**")
+                    st.caption(f"19년 실증: `{idx_b['kr_win3y']}`")
+                    st.markdown(f"- {idx_b['kr_action']}\n- *(코스피 고점 -5%↑ 추격 시 3년 승률 18.5%)*")
+                with st.container(border=True, height="stretch"):
+                    st.markdown("**💼 오늘 계좌 권장 배분** (`Core-Satellite`)")
+                    st.markdown(f"**주식 {eq_w}% · 현금·안전자산 {idx_b['cash_safe_w']}%**")
+                    st.caption(f"지수 ETF(코어) `{idx_b['core_etf_w']}%` · 우량 개별주 `{idx_b['sat_stock_w']}%`")
+                    st.markdown(
+                        f"- 개별주는 **아래 5대 관문 통과 종목**만 소액 분할\n"
+                        f"- 4대 검증 매크로 `{macro.get('macro_score_4')}/{macro.get('valid_w_cnt')}` 통과"
+                    )
+        else:
+            b1, b2, b3 = st.columns(3)
+            with b1:
+                st.markdown(f"**🇺🇸 미국 지수 ETF:** {idx_b['us_status']}")
+                st.caption(f"{idx_b['us_dca']} / {idx_b['us_lump']}")
+            with b2:
+                st.markdown(f"**🇰🇷 한국 지수 ETF:** {idx_b['kr_status']}")
+                st.caption(f"{idx_b['kr_action']} ({idx_b['kr_win3y']})")
+            with b3:
+                st.markdown(f"**💼 권장 배분:** 주식 {eq_w}% · 현금 {idx_b['cash_safe_w']}%")
+                st.caption(f"지수 ETF {idx_b['core_etf_w']}% · 개별주 {idx_b['sat_stock_w']}%")
+
+with st.expander(f"🌍 매크로 상세 근거 보기 (4대 승자 · CNN 공포·탐욕 · 3대 위기경보 · VIX/금리/환율)", expanded=False):
+    st.markdown(f"**🧭 오늘의 시장 진단:** {macro['regime_desc']}")
+    if macro.get("contrarian_chance"):
+        st.success(
+            "🔥 **19년 백테스트 역발상 찬스 구간 점등:** 공포·탐욕 20 이하 또는 VIX 30 이상 패닉 구간에서는 "
+            "역사적으로 향후 12개월 상승 승률이 **85~89%(S&P 500 +15~25%, 코스피 +16~32%)**였습니다. 우량주 분할 매수 기회로 참고하세요."
+        )
+
+    # (A) 계좌 전체 권장 주식/현금 비중 + CNN 공포·탐욕 + 기본 거시 2종
+    fg_val_str = f"{macro['fg_score']:.0f} / 100" if macro.get("fg_score") is not None else "-"
+    fg_sub_str = f"{macro['fg_label'].split(' (')[0]} ({macro.get('fg_source') or ''})" if macro.get("fg_score") is not None else "데이터 대기"
+    us10y_s = f"{macro['us10y']:.2f}%" if macro.get("us10y") is not None else "-"
+    vix_s = f"{macro['vix']:.1f}" if macro.get("vix") is not None else "-"
+    fx_s = f"{macro['usdkrw']:,.0f}원" if macro.get("usdkrw") is not None else "-"
+    ks_s = f"200선 {macro['ks_dist_200']:+.1f}%" if macro.get("ks_dist_200") is not None else "-"
+
     if hasattr(st, "grid"):
-        with st.grid(4, min_column_width=145, gap="small"):
-            st.metric("미국 10년물 금리", us10y_s, f"1개월 {macro['us10y_chg']:+.1f}%" if macro["us10y_chg"] is not None else None, delta_color="inverse", border=True)
-            st.metric("VIX 공포지수", vix_s, "30↑ 극공포 / 20↓ 안정", delta_color="off", border=True)
-            st.metric("원/달러 환율", fx_s, f"1개월 {macro['fx_chg']:+.1f}%" if macro["fx_chg"] is not None else None, delta_color="inverse", border=True)
-            st.metric("크레딧 추세 (HYG/IEF)", cr_s, "하락 시 신용경계", delta_color="normal", border=True)
+        with st.grid(4, min_column_width=136, gap="small"):
+            st.metric("🛡️ 계좌 권장 주식비중", f"{eq_w}% (현금 {100 - eq_w}%)", f"4대 핵심 {macro.get('macro_score_4')}/{macro.get('valid_w_cnt')} 통과", delta_color="off", border=True, height="stretch")
+            st.metric("🔥 공포·탐욕 지수", fg_val_str, fg_sub_str, delta_color="off", border=True, height="stretch")
+            st.metric("VIX 공포 / 미10년 금리", f"VIX {vix_s}", f"미10년물 {us10y_s}", delta_color="off", border=True, height="stretch")
+            st.metric("원/달러 · 코스피 추세", fx_s, f"코스피 {ks_s}", delta_color="off", border=True, height="stretch")
     else:
         mc1, mc2, mc3, mc4 = st.columns(4)
-        mc1.metric("미국 10년물 금리", us10y_s)
-        mc2.metric("VIX 공포지수", vix_s)
-        mc3.metric("원/달러 환율", fx_s)
-        mc4.metric("크레딧 추세 (HYG/IEF)", cr_s)
+        mc1.metric("🛡️ 권장 주식비중", f"{eq_w}%")
+        mc2.metric("🔥 공포·탐욕 지수", fg_val_str)
+        mc3.metric("VIX / 미10년물", f"{vix_s} / {us10y_s}")
+        mc4.metric("원/달러 환율", fx_s)
+
+    # (B) 19년 백테스트 4대 검증 승자 지표 (S&P500 MDD -56.8%->-18.9% / 코스피 연+10.15%)
+    st.markdown("##### 🏆 19년 백테스트 검증 4대 핵심 신호등 (통과 개수 → 권장 주식비중 자동 산출)")
+    w_cards = macro.get("winners_cards") or []
+    if w_cards:
+        if hasattr(st, "grid"):
+            with st.grid(4, min_column_width=136, gap="small"):
+                for wc in w_cards:
+                    st.metric(wc["title"], wc["value"], wc["sub"], delta_color="off", border=True, height="stretch")
+        else:
+            wcols = st.columns(4)
+            for idx_w, wc in enumerate(w_cards[:4]):
+                wcols[idx_w].metric(wc["title"], wc["value"], wc["sub"], delta_color="off")
+
+    # (C) 3대 숨은 위기 조기경보등
+    st.markdown("##### 💣 3대 숨은 위기 조기경보등 (평소엔 🟢 정상 · 위험 구간만 점등)")
+    h_alerts = macro.get("hidden_alerts") or []
+    if h_alerts:
+        if hasattr(st, "grid"):
+            with st.grid(3, min_column_width=160, gap="small"):
+                for ha in h_alerts:
+                    st.metric(ha["name"], ha["value"], ha["status"], delta_color="off", border=True, height="stretch")
+        else:
+            acols = st.columns(3)
+            for idx_a, ha in enumerate(h_alerts[:3]):
+                acols[idx_a].metric(ha["name"], ha["value"], ha["status"], delta_color="off")
+
+    st.caption(
+        "※ 2007~2026년 19년 실증 백테스트 근거: 4대 핵심 지표 통과 수에 비례해 주식비중을 조절할 경우 "
+        "S&P 500 최대낙폭 `-56.8% → -18.9%`, 코스피 연수익률 `+6.4% → +10.2%`(MDD `-54.5% → -30.1%`)로 방어 효과가 검증되었습니다."
+    )
 
 
 # ── 상단 2: 실시간 종목 자동완성 검색 (예: "엔비" 입력 -> 아래에 클릭 버튼 즉시 표시)
@@ -2962,6 +3146,34 @@ if ticker:
         quant_z = compute_altman_z_score(metrics, bundle["financials"], bundle["balance_sheet"], sector=sector, industry=industry)
         quant_p = compute_quant_price_stats(bundle["hist_1y"], is_kr=bool(kr_code6))
         quant_mf = compute_quant_multifactor(metrics, quant_p, quant_f, quant_z, forecast, eps_rev)
+        hist_for_bt = bundle.get("hist_long") if (isinstance(bundle.get("hist_long"), pd.DataFrame) and not bundle["hist_long"].empty) else bundle["hist_1y"]
+        bench_ser = macro.get("ks_series") if kr_code6 else macro.get("sp_series")
+        bench_nm = "코스피 지수" if kr_code6 else "S&P 500 지수"
+        stock_bt = compute_stock_defense_backtest(
+            hist_for_bt,
+            macro_score_series=macro.get("macro_score_series"),
+            is_kr=bool(kr_code6),
+            bench_series=bench_ser,
+            bench_name=bench_nm,
+        )
+        beginner_sim = compute_beginner_risk_simulation(hist_for_bt, stock_bt=stock_bt)
+
+        # PEAD (어닝 서프라이즈 직후 추세 — Bernard & Thomas 1989) 산출
+        eh_df_top = parse_earnings_surprise(bundle["earnings_history"], bundle["earnings_dates"])
+        pead_info: dict = {"ok": False}
+        if not eh_df_top.empty and "서프라이즈(%)" in eh_df_top.columns:
+            surps = pd.to_numeric(eh_df_top["서프라이즈(%)"], errors="coerce").dropna()
+            if not surps.empty:
+                last_s = float(surps.iloc[-1])
+                beats = int((surps.tail(4) > 0).sum())
+                tot_q = int(len(surps.tail(4)))
+                if last_s >= 5.0 and beats >= 3:
+                    pead_info = {"ok": True, "badge": f"🔥 연속 서프라이즈 강세 (최근 {last_s:+.1f}% · {beats}/{tot_q}분기 상회)"}
+                elif last_s > 0:
+                    pead_info = {"ok": True, "badge": f"🟢 최근 분기 상회 ({last_s:+.1f}% · {beats}/{tot_q}분기 상회)"}
+                elif last_s <= -5.0:
+                    pead_info = {"ok": True, "badge": f"🔴 실적 어닝쇼크 주의 (최근 {last_s:+.1f}%)"}
+
         sector_char = detect_sector_characteristics(sector, industry)
         summary_5s = build_5sec_summary(
             display_name=display_name,
@@ -2992,6 +3204,7 @@ if ticker:
             target_mean=target_mean,
             sector=sector,
             industry=industry,
+            pead_info=pead_info,
         )
 
         # 상단 종목 헤더 + 비교함 담기 + 즉시 최신화 버튼
@@ -3022,137 +3235,361 @@ if ticker:
 
         fetched_at = bundle.get("fetched_at", "-")
         src_txt = " · ".join(dict.fromkeys(data_sources)) if data_sources else "무료 금융 API"
+        sec_note_inline = f"  |  ℹ️ {sector_char['badge']}" if sector_char else ""
         st.caption(
-            f"🕒 최신화: {fetched_at}  |  🔗 연동 출처: {src_txt}  |  "
-            f"📅 연간 결산: {metrics['annual_range']}  |  "
-            f"재무상태표: {metrics['bs_date']} ({metrics['fin_currency']})"
+            f"🕒 최신화: {fetched_at}  |  🔗 출처: {src_txt}  |  "
+            f"📅 결산: {metrics['annual_range']} ({metrics['fin_currency']}){sec_note_inline}"
         )
-
-        if sector_char:
-            st.info(f"**{sector_char['badge']}** — {sector_char['note']}")
 
         if not metrics["same_ccy"]:
             st.info(
                 f"거래 통화({metrics['currency']})와 재무제표 통화({metrics['fin_currency']})가 다른 ADR 종목입니다. "
-                "시총 대비 절대금액 비율 지표는 통화 왜곡 방지를 위해 자동 제외하고 비율 지표 위주로 환산했습니다."
+                "비율 지표 위주로 자동 환산했습니다."
             )
 
-        # 🧭 개인투자자 매수 의사결정 5대 관문 · 리스크 우선 실행 가이드 (모바일·PC 최우선 배치)
+        # 🧭 개별주 핵심 의사결정 시트 (결론 배너 -> 핵심 가격 4카드 -> 2단 방어표 -> 충돌·트리거)
         with st.container(border=True):
             badge_safe = html_lib.escape(buy_decision["action_badge"])
             accent = buy_decision["action_color"]
             st.html(
                 f"""
-                <div style="border-left: 5px solid {accent}; padding: 0.55rem 0.85rem; border-radius: 0.45rem;
-                            background: color-mix(in srgb, {accent} 10%, transparent); margin-bottom: 0.5rem;">
-                    <div style="font-size: 0.78rem; font-weight: 600; opacity: 0.8; margin-bottom: 0.15rem;">
-                        🧭 개인투자자 매수 의사결정 5대 관문 판정 · 통과 {buy_decision['pass_cnt']}/5 · 권장 최대 비중 {buy_decision['rec_max_weight']:.0f}% 이하
+                <div style="border-left: 5px solid {accent}; padding: 0.6rem 0.9rem; border-radius: 0.45rem;
+                            background: color-mix(in srgb, {accent} 10%, transparent); margin-bottom: 0.55rem;">
+                    <div style="font-size: 0.78rem; font-weight: 600; opacity: 0.85; margin-bottom: 0.15rem;">
+                        🧭 개별주 매수 최종 판정 · 5대 관문 {buy_decision['pass_cnt']}/5 통과 · 계좌 최대 비중 {buy_decision['rec_max_weight']:.0f}% 이하
                     </div>
-                    <div style="font-size: 1.15rem; font-weight: 800; line-height: 1.3; color: {accent};">
+                    <div style="font-size: 1.18rem; font-weight: 800; line-height: 1.3; color: {accent};">
                         {badge_safe}
                     </div>
                 </div>
                 """
             )
             st.markdown(buy_decision["action_headline"])
+            st.markdown(f"**📋 실행 원칙:** `{buy_decision['split_plan']}`")
 
             if buy_decision["hard_red_flags"]:
                 st.error(
-                    "**⛔ 치명적 결격 경보 (Hard Red Flag — 매수 적합 판정 자동 차단)**\n"
+                    "**⛔ 치명적 결격 경보 (Hard Red Flag — 매수 적합 자동 차단)**\n"
                     + "\n".join(f"- {rf}" for rf in buy_decision["hard_red_flags"])
                 )
 
-            # 5대 매수 관문 신호등 (PC 5열 / 모바일 2열 자동 반응형)
-            if hasattr(st, "grid"):
-                with st.grid(5, min_column_width=136, gap="small"):
-                    for g in buy_decision["gates"]:
-                        st.metric(g["title"], g["label"], g["evidence"], delta_color="off", border=True, height="stretch")
-            else:
-                g_cols = st.columns(5)
-                for idx_g, g in enumerate(buy_decision["gates"]):
-                    g_cols[idx_g].metric(g["title"], g["label"], g["evidence"], delta_color="off")
-
-            # 실전 실행 가이드 (분할 전략 · ATR 눌림목 · 위험관리선)
+            # (1) 핵심 가격·비중 4카드 (초보자가 바로 이해할 수 있는 일상 한글 라벨)
             pp = buy_decision["price_plan"]
-            st.markdown(f"**📋 권장 실행 전략:** `{buy_decision['split_plan']}`")
             if pp["current"] is not None:
+                if fair_val.get("ok"):
+                    m_pct = float(fair_val["margin_pct"])
+                    fv_delta = f"적정가까지 +{m_pct:.1f}% 여력" if m_pct >= 0 else f"적정가보다 {abs(m_pct):.1f}% 비쌈"
+                elif target_mean and price:
+                    t_pct = (target_mean - price) / price * 100.0
+                    fv_delta = f"증권사 목표가 대비 {t_pct:+.1f}%"
+                else:
+                    fv_delta = "가격 수준 확인"
+                pb_pct = f"지금보다 {abs((pp['pullback_1atr'] / pp['current'] - 1) * 100):.1f}% 내려오면 추가" if (pp["pullback_1atr"] and pp["current"]) else "분할 추가 가격"
+                st_pct = f"지금보다 {abs((pp['stop_2atr'] / pp['current'] - 1) * 100):.1f}% 하락 시 비중 축소" if (pp["stop_2atr"] and pp["current"]) else "위험 관리 가격"
                 if hasattr(st, "grid"):
                     with st.grid(4, min_column_width=136, gap="small"):
-                        st.metric("현재 주가", pp["current_fmt"], f"퀀트 {quant_mf['total_score']}점 ({quant_mf['grade'].split(' (')[0]})", delta_color="off", border=True, height="stretch")
-                        st.metric("1차 눌림목 분할선 (-1×ATR)", pp["pullback_fmt"], "분할 추가 고려 구간", delta_color="off", border=True, height="stretch")
-                        st.metric("위험관리 · 재점검선 (-2×ATR)", pp["stop_fmt"], "이탈 시 손절·비중 축소 점검", delta_color="off", border=True, height="stretch")
-                        st.metric("계좌 권장 최대 비중", f"{buy_decision['rec_max_weight']:.0f}% 이하", f"F-Score {quant_f['grade'].split(' (')[0]}", delta_color="off", border=True, height="stretch")
+                        st.metric("현재 주가", pp["current_fmt"], fv_delta, delta_color="off", border=True, height="stretch")
+                        st.metric("조금 싸지면 살 가격 (1차 분할)", pp["pullback_fmt"], pb_pct, delta_color="off", border=True, height="stretch")
+                        st.metric("이 가격 깨지면 위험 (손절·축소선)", pp["stop_fmt"], st_pct, delta_color="off", border=True, height="stretch")
+                        st.metric("내 계좌 최대 투자 한도", f"{buy_decision['rec_max_weight']:.0f}% 이하", f"오늘 시장 권장 주식비중 {eq_w}% 반영", delta_color="off", border=True, height="stretch")
                 else:
                     p1, p2, p3, p4 = st.columns(4)
-                    p1.metric("현재 주가", pp["current_fmt"])
-                    p2.metric("1차 눌림목 (-1×ATR)", pp["pullback_fmt"])
-                    p3.metric("위험관리선 (-2×ATR)", pp["stop_fmt"])
-                    p4.metric("권장 최대 비중", f"{buy_decision['rec_max_weight']:.0f}% 이하")
+                    p1.metric("현재 주가", pp["current_fmt"], fv_delta, delta_color="off")
+                    p2.metric("조금 싸지면 살 가격", pp["pullback_fmt"])
+                    p3.metric("위험 관리(손절·축소)선", pp["stop_fmt"])
+                    p4.metric("계좌 최대 투자 한도", f"{buy_decision['rec_max_weight']:.0f}% 이하")
 
-            # 신호 충돌 자동 해설 & 매수 전 확인 트리거
+            # (2) 표 1 (전체 가로폭): 초보자용 7가지 핵심 안전 진단표 (전문용어 완전 번역)
+            st.markdown("##### 🛡️ 초보자용 7가지 핵심 안전 진단표 (전문용어 없이 내 돈 기준 풀이)")
+            st.caption("어려운 증권 용어 대신 **'내 돈을 지켜줄 수 있는 회사인가?'** 7가지 질문으로 쉽게 번역했습니다.")
+
+            gates = buy_decision["gates"]
+            g1, g2, g3, g4, g5 = gates[0], gates[1], gates[2], gates[3], gates[4]
+            avg_exp_s = round(sum(r["score"] for r in all_results) / len(all_results)) if all_results else None
+
+            def _plain_sig(status: str, ok_lbl: str, mid_lbl: str, bad_lbl: str) -> str:
+                if status == "pass":
+                    return f"🟢 {ok_lbl}"
+                if status == "caution":
+                    return f"🟡 {mid_lbl}"
+                if status == "fail":
+                    return f"🔴 {bad_lbl}"
+                return "⚪ 확인 필요"
+
+            # Q1. 회사 체력 (돈 잘 버는 탄탄한 회사인가?)
+            si_chk = f"{sector} {industry}".lower()
+            is_bank_ui = any(k in si_chk for k in ("bank", "financial", "insurance", "은행", "금융", "보험"))
+            is_reit_ui = any(k in si_chk for k in ("reit", "real estate", "리츠", "부동산"))
+            q1_parts = []
+            if is_bank_ui:
+                roe_ui = metrics.get("ttm_roe") if (metrics.get("ttm_roe") is not None and pd.notna(metrics.get("ttm_roe"))) else metrics.get("avg_roe")
+                if roe_ui is not None and pd.notna(roe_ui):
+                    q1_parts.append(f"금융·은행 업종 기준 평가 (자기자본 수익률 {float(roe_ui):.1f}%)")
+                else:
+                    q1_parts.append("금융·은행 업종 전용 안전 기준으로 평가")
+            elif is_reit_ui:
+                dy_ui = metrics.get("div_yield_pct")
+                opm_ui = metrics.get("ttm_opm")
+                r_bits = []
+                if dy_ui is not None and pd.notna(dy_ui):
+                    r_bits.append(f"배당 연 {float(dy_ui):.1f}%")
+                if opm_ui is not None and pd.notna(opm_ui):
+                    r_bits.append(f"영업이익률 {float(opm_ui):.1f}%")
+                q1_parts.append(f"부동산 리츠 업종 기준 평가 ({' · '.join(r_bits)})" if r_bits else "부동산 리츠 업종 전용 기준으로 평가")
+            elif avg_exp_s is not None:
+                q1_parts.append(f"투자 전문가 24인 평가 평균 {avg_exp_s}점")
+            if quant_f.get("ok") and (quant_f.get("valid_cnt") or 0) >= 5:
+                q1_parts.append(f"최근 수익·현금흐름 건전성 {quant_f['valid_cnt']}개 중 {quant_f['score']}개 합격")
+            if not q1_parts:
+                q1_parts.append(g1["evidence"])
+            q1_row = {
+                "쉽게 묻는 핵심 질문": "1. 돈 잘 버는 탄탄한 회사인가?",
+                "신호등": _plain_sig(g1["status"], "탄탄함", "보통 · 점검", "부실 주의"),
+                "쉬운 풀이 (내 돈 기준)": " · ".join(q1_parts),
+            }
+
+            # Q2. 미래 성장 (앞으로 2~3년 더 성장할까?)
+            q2_parts = []
+            if eps_rev.get("ok") and eps_rev.get("mode") == "eps":
+                v_eps = eps_rev.get("verdict", "")
+                if "상향" in v_eps:
+                    q2_parts.append("증권사 이익 전망이 올라가는 중")
+                elif "하향" in v_eps:
+                    q2_parts.append("증권사 이익 전망이 내려가는 중(주의)")
+                else:
+                    q2_parts.append("증권사 이익 전망 큰 변화 없음")
+            if forecast and forecast.get("ok"):
+                r_cagr = forecast.get("rev_trend", {}).get("cagr")
+                o_cagr = forecast.get("op_trend", {}).get("cagr")
+                if r_cagr is not None:
+                    q2_parts.append(f"앞으로 3년 매출 연 {r_cagr:+.1f}% 예상")
+                elif o_cagr is not None:
+                    q2_parts.append(f"앞으로 3년 이익 연 {o_cagr:+.1f}% 예상")
+            if pead_info.get("ok"):
+                if "🔥" in pead_info["badge"] or "🟢" in pead_info["badge"]:
+                    q2_parts.append("최근 분기 실적도 예상보다 좋음")
+                elif "🔴" in pead_info["badge"]:
+                    q2_parts.append("최근 분기 실적 예상 하회(주의)")
+            if not q2_parts:
+                q2_parts.append("미래 실적 전망 데이터 부족(보수적 접근)")
+            q2_row = {
+                "쉽게 묻는 핵심 질문": "2. 앞으로 2~3년 더 성장할까?",
+                "신호등": _plain_sig(g2["status"], "성장 기대", "보합 · 선별", "역성장 주의"),
+                "쉬운 풀이 (내 돈 기준)": " · ".join(q2_parts),
+            }
+
+            # Q3. 지금 가격 (지금 주가가 싼 편인가?)
+            q3_parts = []
+            if fair_val.get("ok"):
+                mp = float(fair_val["margin_pct"])
+                if mp >= 15:
+                    q3_parts.append(f"추정 적정 가격보다 낮은 싼 구간 (상승 여력 +{mp:.1f}%)")
+                elif mp >= -10:
+                    q3_parts.append(f"추정 적정 가격과 비슷한 적정 수준 ({mp:+.1f}%)")
+                else:
+                    q3_parts.append(f"추정 적정 가격보다 약 {abs(mp):.1f}% 비싼 편")
+            if target_mean and price:
+                tp_gap = (target_mean - price) / price * 100.0
+                if tp_gap >= 0:
+                    q3_parts.append(f"증권사 평균 목표가까지 +{tp_gap:.1f}% 여력")
+                else:
+                    q3_parts.append(f"증권사 평균 목표가보다 {abs(tp_gap):.1f}% 높은 편")
+            if not q3_parts:
+                q3_parts.append("적정 가격 계산 데이터 부족(보수적 접근)")
+            q3_row = {
+                "쉽게 묻는 핵심 질문": "3. 지금 주가가 싼 편인가?",
+                "신호등": _plain_sig(g3["status"], "할인 · 싼 편", "적정 가격대", "비싼 편 주의"),
+                "쉬운 풀이 (내 돈 기준)": " · ".join(q3_parts),
+            }
+
+            # Q4. 부채·파산 안전성 (빚 때문에 망할 위험은 없나?)
+            ic_v = metrics.get("interest_cov")
+            nd_v = metrics.get("net_debt_ebitda")
+            sh_y = metrics.get("shareholder_yield_pct")
+            q4_parts = []
+            if ic_v is not None and pd.notna(ic_v):
+                if float(ic_v) >= 8.0:
+                    q4_parts.append(f"번 돈으로 이자 갚기 매우 여유({float(ic_v):.1f}배)")
+                elif float(ic_v) >= 3.0:
+                    q4_parts.append(f"이자 감당 양호({float(ic_v):.1f}배)")
+                else:
+                    q4_parts.append(f"이자 부담 큼({float(ic_v):.1f}배 · 주의)")
+            if nd_v is not None and pd.notna(nd_v):
+                if float(nd_v) <= 0:
+                    q4_parts.append("빚보다 가진 현금이 더 많은 무차입 우량 구조")
+                elif float(nd_v) <= 2.5:
+                    q4_parts.append(f"영업 현금으로 약 {float(nd_v):.1f}년이면 빚 상환 가능")
+                else:
+                    q4_parts.append(f"빚 상환에 영업 현금 약 {float(nd_v):.1f}년 소요(부담)")
+            if sh_y is not None and pd.notna(sh_y) and float(sh_y) >= 2.0:
+                q4_parts.append(f"배당·자사주 환원 연 {float(sh_y):.1f}%")
+            if not q4_parts or (is_bank_ui and ic_v is None and nd_v is None):
+                if is_bank_ui:
+                    q4_parts.insert(0, "은행·금융업은 예금·대출 구조라 일반 부채비율 대신 수익성·배당으로 안전성 점검")
+                elif is_reit_ui:
+                    q4_parts.insert(0, "부동산 리츠는 담보대출 구조라 배당 여력·영업이익률로 안전성 점검")
+                elif quant_z.get("ok"):
+                    q4_parts.append(f"파산 위험도 점검: {quant_z['zone']}")
+                else:
+                    q4_parts.append("일반 부채 데이터 미제공 — 수익성·현금흐름으로 안전성 확인")
+            if (ic_v is not None and pd.notna(ic_v) and float(ic_v) < 2.0) or (nd_v is not None and pd.notna(nd_v) and float(nd_v) > 4.0):
+                q4_sig = "🔴 빚 부담 주의"
+            elif (nd_v is not None and pd.notna(nd_v) and float(nd_v) <= 1.0) or (ic_v is not None and pd.notna(ic_v) and float(ic_v) >= 8.0):
+                q4_sig = "🟢 매우 안전"
+            else:
+                q4_sig = "🟡 보통 · 양호"
+            q4_row = {
+                "쉽게 묻는 핵심 질문": "4. 빚 때문에 망할 위험은 없나?",
+                "신호등": q4_sig,
+                "쉬운 풀이 (내 돈 기준)": " · ".join(q4_parts),
+            }
+
+            # Q5. 타이밍 (지금 사도 되는 주가 흐름인가?)
+            d200 = tech_signals.get("dist_ma200") if tech_signals.get("ok") else None
+            if d200 is not None:
+                if d200 > 25:
+                    q5_txt = f"최근 1년 평균 주가보다 +{d200:.1f}% 급등한 과열 상태 — 추격 매수 금지, 눌림목 대기"
+                elif d200 >= 0:
+                    q5_txt = f"최근 1년 평균 주가보다 +{d200:.1f}% 위에서 안정적으로 상승 중인 흐름"
+                else:
+                    q5_txt = f"최근 1년 평균 주가보다 {d200:.1f}% 아래(떨어지는 중) — 1~4번이 탄탄할 때만 소액 분할"
+            else:
+                q5_txt = "장기 추세 데이터 부족 — 천천히 나눠서 분할 매수 권장"
+            q5_row = {
+                "쉽게 묻는 핵심 질문": "5. 지금 사도 되는 흐름(타이밍)인가?",
+                "신호등": _plain_sig(g4["status"], "상승 흐름 양호", "흔들림 · 분할", "하락·과열 주의"),
+                "쉬운 풀이 (내 돈 기준)": q5_txt,
+            }
+
+            # Q6. 흔들림·손실 위험 (초보자가 버틸 수 있는 변동성인가?)
+            if beginner_sim.get("ok") and beginner_sim.get("drop20_ls_pct") is not None:
+                d20_v = beginner_sim["drop20_ls_pct"]
+                uw_v = beginner_sim["uw_months"]
+                uw_un = beginner_sim["uw_unrec"]
+                if d20_v >= 40.0 or (uw_un and uw_v >= 24):
+                    q6_sig = "🔴 롤러코스터 주의"
+                elif d20_v >= 20.0 or uw_v >= 18:
+                    q6_sig = "🟡 흔들림 큼 · 분할 필수"
+                else:
+                    q6_sig = "🟢 비교적 잔잔함"
+                uw_note = f"고점 물림 시 {uw_v:.0f}개월째 미회복!" if uw_un else f"최악 물림 시 본전 회복 최대 {uw_v:.0f}개월"
+                q6_txt = f"몰빵 시 1년 내 -20%↑ 급락 확률 {d20_v:.1f}% · {uw_note} · 계좌 {buy_decision['rec_max_weight']:.0f}% 이하만 권장"
+            else:
+                q6_sig = _plain_sig(g5["status"], "비교적 안정", "보통 변동성", "급등락 주의")
+                q6_txt = f"{g5['evidence']} · 계좌 {buy_decision['rec_max_weight']:.0f}% 이하만 권장"
+            q6_row = {
+                "쉽게 묻는 핵심 질문": "6. 주가 흔들림을 버틸 수 있나?",
+                "신호등": q6_sig,
+                "쉬운 풀이 (내 돈 기준)": q6_txt,
+            }
+
+            # Q7. 지수 ETF 대비 실력 (그냥 지수 ETF 사는 것보다 나은가?)
+            beginner_rows = [q1_row, q2_row, q3_row, q4_row, q5_row, q6_row]
+            if stock_bt.get("ok") and stock_bt.get("bench", {}).get("ok"):
+                bm = stock_bt["bench"]
+                yr_txt = f"{stock_bt['years']:.1f}년"
+                if bm["alpha_cagr"] >= 2.0:
+                    q7_sig = "🟢 지수보다 강함"
+                    q7_txt = f"최근 {yr_txt} 동안 {bm['name']}보다 매년 +{bm['alpha_cagr']:.1f}%p 더 수익을 냈습니다"
+                elif bm["alpha_cagr"] >= 0:
+                    q7_sig = "🟡 지수와 비슷"
+                    q7_txt = f"최근 {yr_txt} 동안 {bm['name']}과 비슷한 성과 (연 {bm['alpha_cagr']:+.1f}%p)"
+                else:
+                    q7_sig = "🔴 지수보다 부진"
+                    q7_txt = f"최근 {yr_txt} 동안 {bm['name']}보다 매년 {bm['alpha_cagr']:.1f}%p 뒤처짐 — 그냥 지수 ETF가 더 안전할 수 있음"
+                beginner_rows.append({
+                    "쉽게 묻는 핵심 질문": f"7. 그냥 {bm['name']} ETF보다 나은가?",
+                    "신호등": q7_sig,
+                    "쉬운 풀이 (내 돈 기준)": q7_txt,
+                })
+
+            st.dataframe(pd.DataFrame(beginner_rows), width="stretch", hide_index=True)
+
+            # (3) 표 2 (전체 가로폭): 내 돈 1,000만 원 실전 시뮬레이션 (손실 확률 · 회복 기간 · 분할 매수 비교)
+            if beginner_sim.get("ok"):
+                st.markdown(f"##### 💰 내 돈 1,000만 원 실전 시뮬레이션 (최근 {beginner_sim['years']:.1f}년 실제 데이터 + 1,000회 모의 검증)")
+                l1 = beginner_sim.get("loss_1y_pct")
+                l3 = beginner_sim.get("loss_3y_pct")
+                uw_m = beginner_sim["uw_months"]
+                uw_u = beginner_sim["uw_unrec"]
+                bs_d = beginner_sim.get("bootstrap", {})
+
+                l1_str = f"{l1:.1f}%" if l1 is not None else "-"
+                l3_sub = f"3년 장기 보유 시 손실 확률 {l3:.1f}%" if l3 is not None else "1년 보유 기준 원금 손실 확률"
+                uw_str_kpi = f"{uw_m:.0f}개월 (미회복)" if uw_u else (f"최대 {uw_m:.0f}개월" if uw_m >= 1 else "거의 없음")
+                uw_sub_kpi = "🚨 고점 물림 시 아직 본전 회복 못함" if uw_u else f"구간: {beginner_sim['uw_str']}"
+                bs_kpi = f"{bs_d['p10']:,}만 ~ {bs_d['p50']:,}만 원" if bs_d.get("ok") else "-"
+                bs_sub = f"1,000회 모의 하위10%(보수적)~보통 (상위10% {bs_d['p90']:,}만)" if bs_d.get("ok") else "모의 시뮬레이션"
+
+                if hasattr(st, "grid"):
+                    with st.grid(3, min_column_width=170, gap="small"):
+                        st.metric("1년 보유 시 원금 손실 확률", l1_str, l3_sub, delta_color="off", border=True, height="stretch")
+                        st.metric("최악 고점 물림 시 본전 회복", uw_str_kpi, uw_sub_kpi, delta_color="off", border=True, height="stretch")
+                        st.metric("1년 뒤 1,000만 원 예상 (하위10%~보통)", bs_kpi, bs_sub, delta_color="off", border=True, height="stretch")
+                else:
+                    s1, s2, s3 = st.columns(3)
+                    s1.metric("1년 보유 손실 확률", l1_str)
+                    s2.metric("최악 물림 본전 회복", uw_str_kpi)
+                    s3.metric("1년 뒤 예상 (하위10%~보통)", bs_kpi)
+
+                st.dataframe(beginner_sim["sim_df"], width="stretch", hide_index=True)
+                st.caption(
+                    "※ 과거 실제 주가 기준(매매 수수료·세금 왕복 0.2% 반영). "
+                    "'1년 내 -20%↑ 폭락 확률'은 매수 후 1년 안에 계좌가 한 번이라도 -20% 이하로 떨어졌던 비율, "
+                    "'6개월 분할 매수'는 1,000만 원을 6개월간 나눠 투입한 1년 보유 기준입니다."
+                )
+
+                for tk_line in beginner_sim["takeaways"]:
+                    st.markdown(f"- {tk_line}")
+
+                if stock_bt.get("ok"):
+                    with st.expander(f"🔍 전문가용 상세 백테스트 원시 수치 보기 (최악 폭락기 {stock_bt['worst_period_str']} · 2022 폭락장 · 5년 누적수익)"):
+                        st.caption(stock_bt["verdict"])
+                        st.dataframe(stock_bt["summary_df"], width="stretch", hide_index=True)
+                        st.caption("상세 낙폭·수익 곡선 차트는 아래 **🛡️ 5년 백테스트 · 방어** 탭에서 확인하세요.")
+            elif stock_bt.get("ok"):
+                wp = stock_bt["worst_period_str"]
+                st.markdown(f"##### 💥 하락장 생존 백테스트 표 (최악 폭락기 `{wp}` · 비용 0.2%)")
+                st.dataframe(stock_bt["summary_df"], width="stretch", hide_index=True)
+                st.caption(f"{stock_bt['verdict']} *(상세 차트는 아래 **🛡️ 5년 백테스트 · 방어** 탭)*")
+            else:
+                st.info("장기 일봉 데이터가 부족해 1,000만 원 실전 시뮬레이션 표를 표시할 수 없습니다.")
+
+            # (3) 신호 충돌 해설 & 매수 전 확인 트리거 (간결한 2열)
             s_l, s_r = st.columns(2)
             with s_l:
                 if buy_decision["conflicts"]:
-                    st.markdown("**⚖️ 지표 간 신호 충돌 해설 (꼭 읽고 판단하세요)**")
-                    for cf_txt in buy_decision["conflicts"]:
+                    st.markdown("**⚖️ 왜 조심해야 하나? (신호 충돌 해설)**")
+                    for cf_txt in buy_decision["conflicts"][:3]:
                         st.markdown(f"- {cf_txt}")
                 else:
                     st.markdown("**🟢 핵심 강점**")
-                    for st_txt in summary_5s["strengths"]:
+                    for st_txt in summary_5s["strengths"][:3]:
                         st.markdown(f"- {st_txt}")
             with s_r:
-                st.markdown("**🎯 매수 · 비중 확대 전 확인 조건 (트리거)**")
-                for tr_txt in buy_decision["triggers"]:
+                st.markdown("**🎯 매수 · 비중 확대 전 확인 조건**")
+                for tr_txt in buy_decision["triggers"][:3]:
                     st.markdown(f"- {tr_txt}")
 
+            # (4) 보유자 매도·홀딩 3원칙 (처분 효과 차단)
+            hg = buy_decision["holder_guide"]
+            with st.expander(f"📌 이미 보유 중이라면? — {hg['badge']} (매도·홀딩 3원칙)", expanded=False):
+                st.markdown(hg["action"])
+                for hc in hg["checks"]:
+                    st.markdown(f"- {hc}")
+
             st.caption(
-                "※ 본 5대 관문 판정은 공시 재무제표 · 증권사 컨센서스 · 변동성(ATR/MDD)을 결합한 정량 보조 지표이며, "
+                "※ 본 분석은 공시 재무제표 · 증권사 컨센서스 · 과거 백테스트 기반 정량 보조 지표이며, "
                 "최종 매수·매도 결정과 책임은 투자자 본인에게 있습니다."
             )
 
-        # 핵심 요약 KPI 5개 (PC 5열 / 태블릿 3열 / 모바일 2열 자동 반응형 카드)
-        risk_avg_delta = f"🛡️ 리스크 방어 {summary_5s['avg_risk']:.1f}점" if summary_5s["avg_risk"] is not None else None
-        if fair_val.get("ok"):
-            kpi3 = ("자체 적정가(중간)", format_price_val(fair_val["mid"], ccy), f"안전마진 {fair_val['margin_pct']:+.1f}%", "normal")
-        else:
-            show_roic = metrics["ttm_roic"] if use_ttm else metrics["avg_roic"]
-            kpi3 = (f"ROIC ({'TTM' if use_ttm else '다년평균'})", format_pct(show_roic), f"영업이익률 {format_pct(metrics['ttm_opm'] if use_ttm else metrics['avg_opm'])}", "off")
-
-        if forecast.get("ok") and forecast["rev_trend"].get("cagr") is not None:
-            kpi4 = ("향후 3년 매출 추세", f"연 {forecast['rev_trend']['cagr']:+.1f}%", forecast["rev_trend"]["label"].split(" (")[0], "off")
-        else:
-            kpi4 = ("매출 성장률 (YoY)", format_pct(metrics["rev_yoy"], signed=True), f"CAGR {format_pct(metrics['rev_cagr'])}", "off")
-
-        if target_mean and price:
-            upside = (target_mean - price) / price * 100.0
-            kpi5 = (target_source or "평균 목표주가", format_price_val(target_mean, ccy), f"{upside:+.1f}%", "normal")
-        else:
-            kpi5 = ("시가총액", format_big_money(metrics["mcap"], ccy), None, "off")
-
-        if hasattr(st, "grid"):
-            with st.grid(5, min_column_width=140, gap="small"):
-                st.metric("현재가", format_price_val(price, ccy), tech_signals["rsi_badge"] if tech_signals.get("ok") else None, delta_color="off", border=True, height="stretch")
-                st.metric(f"선택 그룹 평균 ({len(filtered)}명)", f"{avg_score:.1f}점 / 100", risk_avg_delta, delta_color="off", border=True, height="stretch")
-                st.metric(kpi3[0], kpi3[1], kpi3[2], delta_color=kpi3[3], border=True, height="stretch")
-                st.metric(kpi4[0], kpi4[1], kpi4[2], delta_color=kpi4[3], border=True, height="stretch")
-                st.metric(kpi5[0], kpi5[1], kpi5[2], delta_color=kpi5[3], border=True, height="stretch")
-        else:
-            h1, h2, h3, h4, h5 = st.columns(5)
-            h1.metric("현재가", format_price_val(price, ccy))
-            h2.metric(f"선택 그룹 평균 ({len(filtered)}명)", f"{avg_score:.1f}점 / 100")
-            h3.metric(kpi3[0], kpi3[1], kpi3[2], delta_color=kpi3[3])
-            h4.metric(kpi4[0], kpi4[1], kpi4[2], delta_color=kpi4[3])
-            h5.metric(kpi5[0], kpi5[1], kpi5[2], delta_color=kpi5[3])
-
-        st.divider()
-
-        tab_scores, tab_quant, tab_leading, tab_trend, tab_company, tab_compare = st.tabs([
+        tab_scores, tab_backtest, tab_leading, tab_trend, tab_company, tab_compare = st.tabs([
             "🏆 24인 대가",
-            "🤖 퀀트 트레이더",
+            "🛡️ 5년 백테스트 · 방어",
             "⚡ 선행 · 적정가",
             "📈 3년 · 재무",
             "🏢 점유율 · 목표가",
-            "⚖️ 종목 비교",
+            "⚖️ 포트폴리오 분산 · 비교",
         ])
 
         # ═════════════════════════════════════════════════════════════════════
@@ -3242,34 +3679,43 @@ if ticker:
                         render_expert_detail_body(clicked_expert, company_label)
 
         # ═════════════════════════════════════════════════════════════════════
-        # [탭 2] 퀀트 트레이더 엔진 (6팩터 · F/Z-Score · VaR/MDD · 백테스트 · 포지션 사이징)
+        # [탭 2] 5년 자본 방어 백테스트 · 재무 안전성(F/Z-Score) · ATR 손절 계산기
         # ═════════════════════════════════════════════════════════════════════
-        with tab_quant:
-            # ── (1) 6대 팩터 멀티-팩터 퀀트 종합 모델 ─────────────────────────
-            st.markdown("### 🤖 6대 팩터 멀티-팩터 퀀트 스코어")
-            qm_l, qm_r = st.columns([1.15, 2.0])
-            with qm_l:
+        with tab_backtest:
+            # ── (1) 이 종목 하락장 기준 5년 자본 방어 백테스트 ─────────────────
+            st.markdown("### 💥 하락장 기준 5년 자본 방어 백테스트 (미래참조 차단 · 왕복 0.2% 비용 반영)")
+            if stock_bt.get("ok"):
+                st.caption(
+                    f"전체 평가 구간: **{stock_bt['period_label']}** · 최악의 폭락기(**`{stock_bt['worst_period_str']}`**) 및 **2022년 폭락장**에서 "
+                    "방어 전략이 실제로 원금을 얼마나 지켜냈는지 비교합니다. *(일간 휩소 방지를 위해 월말 리밸런싱 기준)*"
+                )
                 with st.container(border=True):
-                    st.metric("퀀트 6팩터 종합 점수", f"{quant_mf['total_score']}점 / 100점", quant_mf["grade"], delta_color="off")
-                    st.progress(min(max(quant_mf["total_score"] / 100.0, 0.0), 1.0))
-                    if quant_p.get("ok"):
-                        st.markdown(f"**트레이딩 시그널:** {quant_p['curr_signal']}")
-                        st.caption(f"변동성 타겟팅 권장 최대 비중: 포트폴리오의 **{quant_p['vol_target_weight']}% 이하**")
-            with qm_r:
-                c_qf = make_quant_factor_chart(quant_mf["df"])
-                if c_qf is not None:
-                    st.altair_chart(c_qf, width="stretch")
+                    st.markdown(f"**현재 방어 시그널:** {stock_bt['curr_defense_signal']}")
+                    if stock_bt.get("bench", {}).get("ok"):
+                        st.markdown(f"**시장 지수 대비 상대강도:** {stock_bt['bench']['rs_badge']}")
+                    st.markdown(stock_bt["verdict"])
+                    st.dataframe(stock_bt["summary_df"], width="stretch", hide_index=True)
+
+                c_dd5 = make_5y_dd_chart(stock_bt["dd_df"])
+                if c_dd5 is not None:
+                    st.altair_chart(c_dd5, width="stretch")
+
+                c_eq5 = make_5y_defense_chart(stock_bt["eq_df"], stock_bt["period_label"])
+                if c_eq5 is not None:
+                    st.altair_chart(c_eq5, width="stretch")
+            else:
+                st.info("장기 일봉 주가 데이터가 부족해 5년 백테스트를 산출할 수 없습니다.")
 
             st.divider()
 
-            # ── (2) 월가 퀀트 회계·파산 공식 (피오트로스키 F-Score & 알트만 Z-Score)
-            st.markdown("### 🧮 월가 퀀트 회계 · 파산 예측 공식")
+            # ── (2) 재무 부실·파산 방어 공식 (피오트로스키 F-Score & 알트만 Z-Score)
+            st.markdown("### 🧮 재무 부실 · 파산 방어 체크 (피오트로스키 F-Score & 알트만 Z-Score)")
             fz_l, fz_r = st.columns(2)
             with fz_l:
                 with st.container(border=True):
                     st.markdown("#### 피오트로스키 F-Score (9점 만점)")
                     st.metric("F-Score 판정", quant_f["grade"])
-                    st.caption("수익성(4) · 재무건전성(3) · 영업효율(2) 총 9개 이진(0/1) 퀀트 체크")
+                    st.caption("수익성(4) · 재무건전성(3) · 영업효율(2) 9개 항목 중 2점 이하는 부실 경고")
             with fz_r:
                 with st.container(border=True):
                     st.markdown("#### 알트만 Z-Score (파산 위험 지수)")
@@ -3283,55 +3729,9 @@ if ticker:
 
             st.divider()
 
-            # ── (3) 위험조정 수익률 · 꼬리 리스크(VaR/CVaR) · MDD ──────────────
-            st.markdown("### 📉 위험조정 수익률 · 꼬리 리스크(VaR/CVaR) · MDD")
+            # ── (3) ATR 기반 실전 손절·익절 & 계좌 비중 계산기 ───────────────
+            st.markdown("### 🎯 내 계좌 맞춤 손절가 · 익절가 · 적정 매수 수량 계산기")
             if quant_p.get("ok"):
-                if hasattr(st, "grid"):
-                    with st.grid(4, min_column_width=145, gap="small"):
-                        st.metric("샤프 비율 (Sharpe)", f"{quant_p['sharpe']:.2f}", "1.0↑ 우수 / 2.0↑ 최상", delta_color="off", border=True)
-                        st.metric("소르티노 비율 (Sortino)", f"{quant_p['sortino']:.2f}", "하락 변동성 대비 수익", delta_color="off", border=True)
-                        st.metric("연환산 변동성", f"{quant_p['ann_vol_pct']:.1f}%", f"12M-1M 모멘텀 {quant_p['mom_12_1']:+.1f}%", delta_color="off", border=True)
-                        st.metric("1년 최대낙폭 (MDD)", f"{quant_p['mdd_pct']:.1f}%", f"95% 일간 VaR {quant_p['var_95']:.2f}%", delta_color="off", border=True)
-                else:
-                    q1, q2, q3, q4 = st.columns(4)
-                    q1.metric("샤프 비율 (Sharpe)", f"{quant_p['sharpe']:.2f}")
-                    q2.metric("소르티노 비율 (Sortino)", f"{quant_p['sortino']:.2f}")
-                    q3.metric("연환산 변동성", f"{quant_p['ann_vol_pct']:.1f}%")
-                    q4.metric("1년 최대낙폭 (MDD)", f"{quant_p['mdd_pct']:.1f}%")
-                st.caption(
-                    f"📌 **꼬리 리스크 해석:** 하루 최악의 5% 급락일(95% VaR) 예상 손실폭은 **`{quant_p['var_95']:.2f}%`**, "
-                    f"극단적 폭락 평균(CVaR)은 **`{quant_p['cvar_95']:.2f}%`**, 일간 상승 승률은 **`{quant_p['win_rate']:.1f}%`**입니다."
-                )
-                c_dd = make_underwater_dd_chart(quant_p["dd_chart_df"])
-                if c_dd is not None:
-                    st.altair_chart(c_dd, width="stretch")
-
-                st.divider()
-
-                # ── (4) 1년 퀀트 추세 전략 백테스트 (미래참조 차단 + 거래비용 반영)
-                st.markdown("### 🧪 1년 퀀트 추세 전략 백테스트 (미래참조 차단 · 거래비용 0.2% 반영)")
-                st.caption("단기(20/60일선) vs 중기(60/120일선 · 고변동성 휩소 완화) vs 단순보유 비교 · 매매 시 편도 0.1% 비용 차감")
-                if hasattr(st, "grid"):
-                    with st.grid(4, min_column_width=145, gap="small"):
-                        st.metric("단기 추세(20/60)", f"{quant_p['bt_qt_ret']:+.1f}%", f"MDD {quant_p['bt_qt_mdd']:.1f}% · 매매 {quant_p['bt_trades_short']}회", delta_color="off", border=True)
-                        st.metric("중기 추세(60/120)", f"{quant_p['bt_qm_ret']:+.1f}%", f"MDD {quant_p['bt_qm_mdd']:.1f}% · 매매 {quant_p['bt_trades_mid']}회", delta_color="off", border=True)
-                        st.metric("단순 보유 (B&H)", f"{quant_p['bt_bh_ret']:+.1f}%", f"MDD {quant_p['bt_bh_mdd']:.1f}%", delta_color="off", border=True)
-                        st.metric("현재 퀀트 시그널", quant_p["curr_signal"].split(" (")[0], "익일 기준 적용", delta_color="off", border=True)
-                else:
-                    b1, b2, b3, b4 = st.columns(4)
-                    b1.metric("단기 추세(20/60)", f"{quant_p['bt_qt_ret']:+.1f}%")
-                    b2.metric("중기 추세(60/120)", f"{quant_p['bt_qm_ret']:+.1f}%")
-                    b3.metric("단순 보유 (B&H)", f"{quant_p['bt_bh_ret']:+.1f}%")
-                    b4.metric("현재 퀀트 시그널", quant_p["curr_signal"].split(" (")[0])
-                c_bt = make_backtest_chart(quant_p["bt_chart_df"])
-                if c_bt is not None:
-                    st.altair_chart(c_bt, width="stretch")
-
-                st.divider()
-
-                # ── (5) ATR 기반 실전 손절·익절 & 포지션 사이징 계산기 ─────────
-                st.markdown("### 🎯 ATR 손절·익절 & 포지션 사이징 계산기")
-
                 def _render_position_sizer():
                     is_kr_ccy = (ccy == "KRW")
                     def_cap = 10_000_000 if is_kr_ccy else 10_000
@@ -3356,28 +3756,34 @@ if ticker:
                         )
 
                     atr_v = quant_p["atr_14"]
+                    base_px = float(price) if (price and price > 0) else float(quant_p["price"])
+                    stop_2 = max(base_px - 2.0 * atr_v, 0.0)
+                    stop_3 = max(base_px - 3.0 * atr_v, 0.0)
+                    tp_2r = base_px + 4.0 * atr_v
+                    tp_3r = base_px + 6.0 * atr_v
                     stop_dist = max(2.0 * atr_v, 1e-6)
                     max_loss_amt = float(cap) * (risk_pct / 100.0)
                     raw_shares = max_loss_amt / stop_dist
-                    max_vol_amt = float(cap) * (quant_p["vol_target_weight"] / 100.0)
-                    rec_amt = min(raw_shares * quant_p["price"], max_vol_amt)
-                    rec_shares = int(rec_amt // quant_p["price"]) if quant_p["price"] > 0 else 0
+                    max_w_pct = buy_decision["rec_max_weight"]
+                    max_vol_amt = float(cap) * (max_w_pct / 100.0)
+                    rec_amt = min(raw_shares * base_px, max_vol_amt)
+                    rec_shares = int(rec_amt // base_px) if base_px > 0 else 0
 
                     if hasattr(st, "grid"):
-                        with st.grid(4, min_column_width=150, gap="small"):
-                            st.metric("14일 ATR (일간 변동폭)", format_price_val(atr_v, ccy), f"현재가 대비 {quant_p['atr_pct']:.2f}%", delta_color="off", border=True)
-                            st.metric("권장 1차 손절가 (2×ATR)", format_price_val(quant_p["stop_loss_2atr"], ccy), f"2차(3×ATR) {format_price_val(quant_p['stop_loss_3atr'], ccy)}", delta_color="off", border=True)
-                            st.metric("권장 익절가 (손익비 1:2)", format_price_val(quant_p["take_profit_2r"], ccy), f"1:3 목표 {format_price_val(quant_p['take_profit_3r'], ccy)}", delta_color="off", border=True)
-                            st.metric("권장 매수 수량 · 금액", f"{rec_shares:,}주", f"약 {format_price_val(rec_shares * quant_p['price'], ccy)}", delta_color="off", border=True)
+                        with st.grid(4, min_column_width=136, gap="small"):
+                            st.metric("14일 ATR (일간 변동폭)", format_price_val(atr_v, ccy), f"현재가 대비 {quant_p['atr_pct']:.2f}%", delta_color="off", border=True, height="stretch")
+                            st.metric("권장 1차 손절가 (2×ATR)", format_price_val(stop_2, ccy), f"2차(3×ATR) {format_price_val(stop_3, ccy)}", delta_color="off", border=True, height="stretch")
+                            st.metric("권장 익절가 (손익비 1:2)", format_price_val(tp_2r, ccy), f"1:3 목표 {format_price_val(tp_3r, ccy)}", delta_color="off", border=True, height="stretch")
+                            st.metric("권장 매수 수량 · 금액", f"{rec_shares:,}주", f"약 {format_price_val(rec_shares * base_px, ccy)}", delta_color="off", border=True, height="stretch")
                     else:
                         a1, a2, a3, a4 = st.columns(4)
                         a1.metric("14일 ATR", format_price_val(atr_v, ccy))
-                        a2.metric("1차 손절가 (2×ATR)", format_price_val(quant_p["stop_loss_2atr"], ccy))
-                        a3.metric("권장 익절가 (1:2)", format_price_val(quant_p["take_profit_2r"], ccy))
+                        a2.metric("1차 손절가 (2×ATR)", format_price_val(stop_2, ccy))
+                        a3.metric("권장 익절가 (1:2)", format_price_val(tp_2r, ccy))
                         a4.metric("권장 수량", f"{rec_shares:,}주")
                     st.caption(
-                        f"💡 1차 손절가 도달 시 최대 손실이 계좌의 **{risk_pct:.1f}%({format_price_val(max_loss_amt, ccy)})**를 넘지 않으면서, "
-                        f"변동성 타겟팅 한도(**최대 {quant_p['vol_target_weight']}%**) 이내로 자동 계산된 퀀트 포지션 규모입니다."
+                        f"💡 1차 손절가 이탈 시 최대 손실이 계좌의 **{risk_pct:.1f}%({format_price_val(max_loss_amt, ccy)})**를 넘지 않으면서, "
+                        f"오늘 매크로·변동성 반영 최대 비중(**{max_w_pct:.1f}% 이하**) 한도로 자동 계산된 안전 매수 규모입니다."
                     )
 
                 if hasattr(st, "fragment"):
@@ -3385,7 +3791,7 @@ if ticker:
                 else:
                     _render_position_sizer()
             else:
-                st.info("1년 일봉 시세 데이터가 부족해 퀀트 통계 및 백테스트를 산출할 수 없습니다.")
+                st.info("1년 일봉 시세 데이터가 부족해 ATR 손절·비중 계산기를 산출할 수 없습니다.")
 
         # ═════════════════════════════════════════════════════════════════════
         # [탭 3] 선행지표 종합 · 자체 적정주가 · 스마트머니 수급 · 타이밍 분석
@@ -3918,8 +4324,7 @@ if ticker:
                     st.info("최근 1년 주가 차트 데이터가 없습니다.")
 
             with ins_r:
-                with st.container(border=True):
-                    st.markdown("#### 🛡️ 리스크 · 수급 · 52주 위치")
+                with st.expander("🛡️ 보조 참고 지표 (52주 위치 · 지분율 · 공매도 · 다음 실적일)", expanded=False):
                     low52, high52 = metrics["low_52w"], metrics["high_52w"]
                     if low52 and high52 and price and high52 > low52:
                         pos_52 = min(max((price - low52) / (high52 - low52), 0.0), 1.0)
@@ -3973,22 +4378,25 @@ if ticker:
                     st.info("최근 연동된 뉴스가 없습니다.")
 
         # ═════════════════════════════════════════════════════════════════════
-        # [탭 5] 관심종목 · 다종목 나란히 비교 (24인 평균 · 리스크 · 안전마진 · 3년 추세)
+        # [탭 6] 내 포트폴리오 진짜 분산 시뮬레이터 (상관계수 · 금/국채 30%) & 다종목 비교
         # ═════════════════════════════════════════════════════════════════════
         with tab_compare:
-            st.markdown("### ⚖️ 관심종목 · 다종목 나란히 비교")
-            st.caption("원하는 종목 2~5개를 쉼표(,)로 입력하거나 상단 '⭐ 비교함 추가'로 담아 24인 점수·리스크 방어·안전마진을 한 번에 비교하세요.")
+            st.markdown("### ⚖️ 내 포트폴리오 진짜 분산 시뮬레이터 & 다종목 비교")
+            st.caption(
+                "내가 고른 2~5개 종목이 **진짜 분산인지(상관계수)** · **금/미국채 30%를 섞었을 때 폭락장 방어력이 얼마나 좋아지는지(5년 백테스트)**와 "
+                "24인 점수를 한 번에 검증합니다."
+            )
 
             default_wl_str = ", ".join(st.session_state.watchlist[:5])
             cmp_input = st.text_input(
-                "비교할 종목 목록 (쉼표로 구분, 최대 5종목)",
+                "내 포트폴리오 / 비교 종목 목록 (쉼표로 구분, 2~5종목)",
                 value=default_wl_str,
-                placeholder="예: SK하이닉스, 삼성전자, NVDA, MO",
+                placeholder="예: NVDA, MO, KB금융, O  또는  SK하이닉스, 삼성전자, NVDA",
                 key="compare_watchlist_input",
             )
             cbtn_l, cbtn_r = st.columns([2, 1])
             with cbtn_l:
-                run_cmp = st.button("⚖️ 24인 점수 · 리스크 · 선행지표 한눈에 비교 실행", type="primary", width="stretch")
+                run_cmp = st.button("🧩 포트폴리오 분산 · 상관계수 · 24인 점수 동시 검증 실행", type="primary", width="stretch")
             with cbtn_r:
                 if st.button("🗑️ 비교함 초기화", width="stretch"):
                     st.session_state.watchlist = [display_name if kr_code6 else ticker]
@@ -3999,19 +4407,48 @@ if ticker:
                 if len(cmp_queries) < 2:
                     st.warning("최소 2개 이상의 종목을 입력해 주세요.")
                 else:
-                    cmp_rows = []
-                    with st.spinner(f"{len(cmp_queries)}개 종목의 24인 대가 점수·리스크·선행지표를 동시 분석 중..."):
+                    resolved_pairs = []
+                    for cq in cmp_queries:
+                        rtk, rnm = resolve_user_query(cq)
+                        if rtk:
+                            resolved_pairs.append((rtk, rnm or cq))
+
+                    with st.spinner(f"{len(cmp_queries)}개 종목의 상관계수·5년 포트폴리오 분산 백테스트 및 24인 점수를 계산 중..."):
+                        port_sim = compute_portfolio_simulation(resolved_pairs)
+                        cmp_rows = []
                         for cq in cmp_queries:
                             rec = analyze_single_stock_for_compare(cq, use_ttm=use_ttm)
                             if rec:
                                 cmp_rows.append(rec)
+
+                    # 1) 포트폴리오 진짜 분산 & 상관계수 5년 시뮬레이션 (Markowitz 1952 · Brinson 1986)
+                    if port_sim.get("ok"):
+                        st.markdown(f"#### 🧩 1. 내 포트폴리오 진짜 분산 검증 (`{port_sim['period_label']}` · 월간 리밸런싱)")
+                        with st.container(border=True):
+                            st.markdown(f"**{port_sim['corr_verdict']}**")
+                            st.dataframe(port_sim["summary_df"], width="stretch", hide_index=True)
+                            with st.expander("📊 종목 간 상관계수 표 보기 (1.0에 가까울수록 하락장에 같이 폭락)"):
+                                st.dataframe(port_sim["corr_df"], width="stretch")
+
+                        c_pdd = make_5y_dd_chart(port_sim["dd_df"])
+                        if c_pdd is not None:
+                            st.altair_chart(c_pdd, width="stretch")
+                        c_peq = make_5y_defense_chart(port_sim["eq_df"], port_sim["period_label"])
+                        if c_peq is not None:
+                            st.altair_chart(c_peq, width="stretch")
+                    else:
+                        st.info(f"포트폴리오 분산 백테스트 생략: {port_sim.get('reason', '데이터 부족')}")
+
+                    st.divider()
+
+                    # 2) 24인 대가 · 리스크 · 안전마진 나란히 비교
+                    st.markdown("#### 🏆 2. 종목별 24인 대가 · 리스크 방어 · 안전마진 비교")
                     if not cmp_rows:
                         st.warning("비교할 종목 데이터를 불러오지 못했습니다.")
                     else:
                         cmp_df = pd.DataFrame(cmp_rows).sort_values("24인 평균", ascending=False).reset_index(drop=True)
                         st.dataframe(cmp_df, width="stretch", hide_index=True)
 
-                        # 종합 점수 vs 리스크 방어 비교 차트
                         chart_df = cmp_df.melt(
                             id_vars=["종목명"],
                             value_vars=["24인 평균", "🛡️ 리스크 방어"],

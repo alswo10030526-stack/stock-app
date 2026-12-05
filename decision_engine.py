@@ -40,6 +40,7 @@ def build_buy_decision(
     target_mean: float | None = None,
     sector: str = "",
     industry: str = "",
+    pead_info: dict | None = None,
 ) -> dict:
     """
     개인투자자 자본 보호 최우선(Capital Preservation First) 5대 관문 매수 의사결정 엔진.
@@ -285,10 +286,16 @@ def build_buy_decision(
     var_95 = float(quant_p["var_95"]) if qp_ok else None
     base_max_w = float(quant_p["vol_target_weight"]) if qp_ok else 10.0
 
-    # 매크로 경계 장세일 경우 권장 최대 비중 추가 보수 조정
+    # 19년 백테스트 검증 매크로 권장 주식비중(100/75/50/20%)과 연동해 하락장 계좌 비중 자동 축소
     macro_regime = str((macro or {}).get("regime") or "")
-    macro_tight = any(k in macro_regime for k in ("경계", "위기", "폭풍", "방어"))
-    rec_max_w = round(max(min(base_max_w * (0.75 if macro_tight else 1.0), 20.0), 3.0), 1)
+    macro_eq_w = (macro or {}).get("macro_equity_weight")
+    if _is_valid_num(macro_eq_w):
+        macro_scale = max(min(float(macro_eq_w) / 100.0, 1.0), 0.35)
+        macro_tight = float(macro_eq_w) <= 50.0
+    else:
+        macro_tight = any(k in macro_regime for k in ("경계", "위기", "폭풍", "방어", "위험"))
+        macro_scale = 0.75 if macro_tight else 1.0
+    rec_max_w = round(max(min(base_max_w * macro_scale, 20.0), 2.5), 1)
 
     if not qp_ok:
         g5_st, g5_lbl, g5_ev = "unknown", "⚪ 변동성 부족", "1년 변동성 데이터 부족"
@@ -364,18 +371,30 @@ def build_buy_decision(
         and g4_st != "fail"
         and g5_st != "fail"
         and (g4_st == "pass" or g5_st == "pass")
-        and not kr_both_sell
         and pass_cnt >= 3
         and unknown_cnt <= 1
     ):
-        action_code = "BUY_SPLIT"
-        action_badge = "🟢 분할 매수 적합 구간"
-        action_color = "#059669"
-        action_headline = (
-            f"**{display_name}**은(는) **5대 관문 중 {pass_cnt}개 통과 · 결격 0건**으로 체력·추세·변동성 균형이 우수합니다. "
-            f"계좌의 **{rec_max_w:.0f}% 이하** 범위에서 2~3회 분할 매수를 고려할 수 있습니다."
-        )
-        split_plan = f"계좌 최대 {rec_max_w:.0f}% 이내 · 2~3회 분할 매수 (1차 40% → 눌림목 30% → 추세 유지 30%)"
+        # 매크로가 현금 방어장(권장 주식비중 <= 50%)이면 개별주 '즉시 매수 적합' 대신 '우량주·소액 분할'로 자동 연동 (신호 충돌 차단!)
+        if macro_tight:
+            action_code = "CAUTION_SPLIT"
+            action_badge = "🟡 우량주 · 시장 방어장 (소액 느린 분할)"
+            action_color = "#D97706"
+            eq_w_txt = f"{int(macro_eq_w)}%" if _is_valid_num(macro_eq_w) else "50% 이하"
+            action_headline = (
+                f"**{display_name}** 자체는 **5대 관문 중 {pass_cnt}개 통과**한 우량 종목이지만, "
+                f"오늘 글로벌 매크로가 **현금 방어장(권장 주식비중 {eq_w_txt})**입니다. "
+                f"큰 비중 진입을 피하고 계좌의 **{rec_max_w:.0f}% 이하 소액**으로 3~4회 천천히 분할하세요."
+            )
+            split_plan = f"시장 방어장 연동 · 계좌 최대 {rec_max_w:.0f}% 이하 소액 3~4회 느린 분할"
+        else:
+            action_code = "BUY_SPLIT"
+            action_badge = "🟢 분할 매수 적합 구간"
+            action_color = "#059669"
+            action_headline = (
+                f"**{display_name}**은(는) **5대 관문 중 {pass_cnt}개 통과 · 결격 0건**으로 체력·추세·변동성 균형이 우수합니다. "
+                f"계좌의 **{rec_max_w:.0f}% 이하** 범위에서 2~3회 분할 매수를 고려할 수 있습니다."
+            )
+            split_plan = f"계좌 최대 {rec_max_w:.0f}% 이내 · 2~3회 분할 매수 (1차 40% → 눌림목 30% → 추세 유지 30%)"
     else:
         action_code = "WATCH"
         action_badge = "🔵 조건부 관심 · 선별 관찰"
@@ -460,6 +479,49 @@ def build_buy_decision(
     stop_2atr = max(price - 2.0 * atr_14, 0.0) if (price and atr_14) else None
     tp_2r = (price + 4.0 * atr_14) if (price and atr_14) else None
 
+    # ── 10. 보유자 매도 · 홀딩 3원칙 (처분 효과 차단 — Odean 1998) ────────────
+    high_52w = float(metrics["high_52w"]) if _is_valid_num(metrics.get("high_52w")) else None
+    trail_stop = max(high_52w - 2.0 * atr_14, 0.0) if (high_52w and atr_14 and high_52w > 2.0 * atr_14) else stop_2atr
+    trail_broken = bool(price and trail_stop and price < trail_stop)
+
+    rule1_sell = has_fatal_flag or g1_st == "fail"
+    rule2_trim = bool(dist_ma200 is not None and dist_ma200 < 0.0)
+    rule3_trail = trail_broken
+
+    if rule1_sell:
+        holder_badge = "🔴 보유자: 매도 · 손절 정리 검토"
+        holder_action = "펀더멘털·재무 결격 신호가 발생했습니다. 본전 생각(처분 효과)에 버티기보다 비중 축소·정리를 우선 검토하세요."
+    elif rule2_trim and rule3_trail:
+        holder_badge = "🟠 보유자: 비중 50% 축소 · 리스크 방어"
+        holder_action = f"200일 장기 추세선({dist_ma200:+.1f}%)과 수익보호 트레일링 스탑({_fmt_px(trail_stop, ccy)})을 모두 이탈했습니다. 절반 이상 현금화로 원금을 지키세요."
+    elif rule2_trim or g3_st == "fail":
+        holder_badge = "🟡 보유자: 일부 분할 익절 · 추세 경계"
+        holder_action = "일부 과열 또는 장기 추세선 아래 조정 구간입니다. 전량 매도보다 20~30% 분할 익절 또는 월말 200일선 안착 여부를 점검하세요."
+    else:
+        holder_badge = "🟢 보유자: 추세 보유 유지 (성급한 익절 금지)"
+        holder_action = (
+            f"체력과 추세가 정상입니다. 수익이 조금 났다고 성급히 팔지 말고, "
+            f"수익보호선({_fmt_px(trail_stop, ccy)}) 또는 월말 200일선 이탈 전까지 추세를 끝까지 누리세요."
+        )
+
+    holder_checks = [
+        f"① 펀더멘털 훼손 여부: {'🔴 결격·체력 훼손 (정리 기준 해당)' if rule1_sell else '🟢 정상 유지'}",
+        f"② 장기 추세(200일선) 유지: {'🟡 200일선 하회(' + f'{dist_ma200:+.1f}%' + ') — 월말 미회복 시 비중 축소' if rule2_trim else ('🟢 200일선 상회 유지' if dist_ma200 is not None else '⚪ 데이터 부족')}",
+        f"③ 수익보호 트레일링 스탑(52주고점-2ATR): `{_fmt_px(trail_stop, ccy)}` ({'🟠 하회 이탈' if rule3_trail else '🟢 상회 유지'})",
+    ]
+
+    # 학계 검증 알파 보조 배지 (총주주환원율 · PEAD 어닝 서프라이즈)
+    alpha_notes: list[str] = []
+    sh_y = metrics.get("shareholder_yield_pct")
+    bb_y = metrics.get("buyback_yield_pct")
+    dv_y = metrics.get("div_yield_pct")
+    if _is_valid_num(sh_y) and float(sh_y) >= 2.0:
+        alpha_notes.append(
+            f"💎 **총주주환원율 `{float(sh_y):.2f}%`** (배당 `{float(dv_y or 0):.2f}%` + 자사주매입 `{float(bb_y or 0):.2f}%`)"
+        )
+    if pead_info and pead_info.get("ok"):
+        alpha_notes.append(f"⚡ **실적 서프라이즈(PEAD):** {pead_info['badge']}")
+
     return {
         "action_code": action_code,
         "action_badge": action_badge,
@@ -473,6 +535,13 @@ def build_buy_decision(
         "hard_red_flags": hard_red_flags,
         "conflicts": conflicts[:4],
         "triggers": triggers[:4],
+        "alpha_notes": alpha_notes,
+        "holder_guide": {
+            "badge": holder_badge,
+            "action": holder_action,
+            "trailing_stop_fmt": _fmt_px(trail_stop, ccy),
+            "checks": holder_checks,
+        },
         "price_plan": {
             "currency": ccy,
             "current": price,
