@@ -844,11 +844,11 @@ def analyze_inventory_and_margin_alert(
     if inv_yoy is not None and rev_yoy_cmp is not None:
         inv_gap = inv_yoy - rev_yoy_cmp
         if inv_gap >= 15.0 and inv_yoy > 10.0:
-            inv_badge = f"🔴 재고 누적 경보 (재고 {inv_yoy:+.1f}% vs 매출 {rev_yoy_cmp:+.1f}%)"
+            inv_badge = f"🔴 재고 누적 경보 (최근 분기 전년비: 재고 {inv_yoy:+.1f}% vs 매출 {rev_yoy_cmp:+.1f}%)"
         elif inv_gap >= 5.0 and inv_yoy > 5.0:
-            inv_badge = f"🟠 재고 소폭 증가 관찰 (재고 {inv_yoy:+.1f}% vs 매출 {rev_yoy_cmp:+.1f}%)"
+            inv_badge = f"🟠 재고 소폭 증가 관찰 (최근 분기 전년비: 재고 {inv_yoy:+.1f}% vs 매출 {rev_yoy_cmp:+.1f}%)"
         else:
-            inv_badge = f"🟢 재고 회전 건전 (재고 {inv_yoy:+.1f}% vs 매출 {rev_yoy_cmp:+.1f}%)"
+            inv_badge = f"🟢 재고 회전 건전 (최근 분기 전년비: 재고 {inv_yoy:+.1f}% vs 매출 {rev_yoy_cmp:+.1f}%)"
 
     return {
         "ok": (gpm_diff is not None or opm_diff is not None or inv_yoy is not None),

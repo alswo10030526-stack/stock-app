@@ -7,6 +7,14 @@ def _is_valid_num(v) -> bool:
     return v is not None and not pd.isna(v)
 
 
+def _fmt_w(w: float) -> str:
+    if w <= 0:
+        return "0%"
+    if abs(w - round(w)) < 1e-6:
+        return f"{int(round(w))}%"
+    return f"{w:.1f}%"
+
+
 def _fmt_px(v: float | None, ccy: str) -> str:
     if not _is_valid_num(v):
         return "-"
@@ -209,14 +217,15 @@ def build_buy_decision(
     if not fv_ok and broker_upside is None:
         g3_st, g3_lbl, g3_ev = "unknown", "⚪ 산출 불가", "적정가·목표가 데이터 부족"
     else:
-        # 교차 검증: 극단적 고평가 탐지 우선
+        # 교차 검증: 자체 적정가 대비 극단 고평가(-30% 이하)면 증권사 목표가와 무관하게 고평가 경보 발동
         severe_overval = (
-            (fv_margin is not None and fv_margin <= -25.0 and (broker_upside is None or broker_upside <= 0.0))
+            (fv_margin is not None and fv_margin <= -30.0)
+            or (fv_margin is not None and fv_margin <= -25.0 and (broker_upside is None or broker_upside <= 0.0))
             or (fv_margin is not None and fv_margin <= -15.0 and broker_upside is not None and broker_upside <= -10.0)
         )
         overval = (
             severe_overval
-            or (fv_margin is not None and fv_margin <= -15.0 and (broker_upside is None or broker_upside < 10.0))
+            or (fv_margin is not None and fv_margin <= -15.0 and (broker_upside is None or broker_upside < 15.0))
             or (fv_margin is None and broker_upside is not None and broker_upside <= -10.0)
         )
         both_under = (
@@ -301,13 +310,13 @@ def build_buy_decision(
         g5_st, g5_lbl, g5_ev = "unknown", "⚪ 변동성 부족", "1년 변동성 데이터 부족"
     elif ann_vol > 55.0 or mdd_pct < -45.0:
         g5_st, g5_lbl = "fail", "🔴 초고변동성"
-        g5_ev = f"연 변동성 {ann_vol:.0f}% · MDD {mdd_pct:.1f}% · 비중 {rec_max_w:.0f}%↓"
+        g5_ev = f"연 변동성 {ann_vol:.0f}% · MDD {mdd_pct:.1f}% · 비중 {_fmt_w(rec_max_w)}↓"
     elif ann_vol > 32.0 or mdd_pct < -25.0:
         g5_st, g5_lbl = "caution", "🟡 중변동성"
-        g5_ev = f"연 변동성 {ann_vol:.0f}% · MDD {mdd_pct:.1f}% · 비중 {rec_max_w:.0f}%↓"
+        g5_ev = f"연 변동성 {ann_vol:.0f}% · MDD {mdd_pct:.1f}% · 비중 {_fmt_w(rec_max_w)}↓"
     else:
         g5_st, g5_lbl = "pass", "🟢 안정 변동성"
-        g5_ev = f"연 변동성 {ann_vol:.0f}% · MDD {mdd_pct:.1f}% · 비중 {rec_max_w:.0f}%↓"
+        g5_ev = f"연 변동성 {ann_vol:.0f}% · MDD {mdd_pct:.1f}% · 비중 {_fmt_w(rec_max_w)}↓"
 
     gates = [
         {"key": "quality", "title": "① 기업 체력", "status": g1_st, "label": g1_lbl, "evidence": g1_ev},
@@ -328,42 +337,52 @@ def build_buy_decision(
         action_code = "AVOID"
         action_badge = "🔴 매수 보류 · 위험 회피"
         action_color = "#DC2626"
+        rec_max_w = 0.0
+        gates[4]["evidence"] = (
+            f"연 변동성 {ann_vol:.0f}% · MDD {mdd_pct:.1f}% · 비중 0% (매수 보류)"
+            if qp_ok
+            else "신규 매수 보류 · 비중 0%"
+        )
         if has_fatal_flag or g1_st == "fail":
-            action_headline = f"**{display_name}**은(는) 재무·실적 관문에서 위험 경고가 확인되어 **현재 신규 매수를 보류**하는 것이 안전합니다."
+            action_headline = f"**{display_name}** 종목은 재무·실적 관문에서 위험 경고가 확인되어 **현재 신규 매수를 보류**하는 것이 안전합니다."
         else:
-            action_headline = f"**{display_name}**은(는) **5대 관문 중 통과 항목이 없고(0/5)** 하락 추세·고변동성 등 경고가 겹쳐 있어 **추세·실적 반등 확인 전까지 매수를 보류**하세요."
-        split_plan = "신규 매수 보류 (기존 보유 시 비중 축소·손절선 점검)"
+            action_headline = f"**{display_name}** 종목은 **5대 관문 통과 항목이 없고** (0/5) 하락 추세·고변동성 등 경고가 겹쳐 있어 **추세·실적 반등 확인 전까지 매수를 보류**하세요."
+        split_plan = "신규 매수 보류 (계좌 비중 0% · 기존 보유 시 비중 축소·손절선 점검)"
     elif g3_st == "fail" or extreme_overbought:
         action_code = "WAIT_VALUATION"
         action_badge = "🟠 우량·고평가/과열 (추격 매수 금지)"
         action_color = "#EA580C"
         if g3_st == "fail":
-            action_headline = f"**{display_name}**은(는) 기업 체력은 확인되나 **현재 주가가 적정가 대비 고평가 구간**입니다. 추격 매수보다 눌림목 조정을 기다리세요."
+            action_headline = f"**{display_name}** 종목은 기업 체력은 확인되나 **현재 주가가 적정가 대비 고평가 구간**입니다. 추격 매수보다 눌림목 조정을 기다리세요."
         else:
-            action_headline = f"**{display_name}**은(는) 단기 **RSI {rsi_v:.1f} 극과열 구간**입니다. 지금 추격 매수하기보다 단기 눌림목 이후 분할 접근이 유리합니다."
+            action_headline = f"**{display_name}** 종목은 단기 **RSI {rsi_v:.1f} 극과열 구간**입니다. 지금 추격 매수하기보다 단기 눌림목 이후 분할 접근이 유리합니다."
         split_plan = "추격 매수 금지 → 적정가 밴드 또는 RSI 55 이하 조정 시 2~3회 분할 재검토"
     elif g1_st == "pass" and g2_st != "fail" and (g4_st == "fail" or g5_st == "fail"):
         action_code = "CAUTION_SPLIT"
-        action_badge = "🟡 우량 저평가 · 추세/변동성 경계 (느린 분할)"
+        val_tag = "저평가" if g3_st == "pass" else "우량주"
+        action_badge = f"🟡 우량 {val_tag} · 추세/변동성 경계 (느린 분할)" if g3_st == "pass" else "🟡 우량주 · 추세/변동성 경계 (느린 분할)"
         action_color = "#D97706"
+        w_lbl = _fmt_w(rec_max_w)
+        val_phrase = "체력과 가격 매력은 우수하지만" if g3_st == "pass" else "기업 체력은 우수하지만"
+        val_phrase2 = "펀더멘털 대비 저평가 구간이나" if g3_st == "pass" else "기업 체력은 양호하나"
         if g4_st == "fail" and g5_st == "fail":
             action_headline = (
-                f"**{display_name}**은(는) 체력과 가격 매력은 우수하지만 **200일선 아래 하락 추세({dist_ma200:+.1f}%) + 초고변동성(MDD {mdd_pct:.1f}%)** 구간입니다. "
-                f"절대 한 번에 사지 말고 **계좌의 {rec_max_w:.0f}% 이하로 4~5회 느린 분할**만 고려하세요."
+                f"**{display_name}** 종목은 {val_phrase} **200일선 아래 하락 추세**({dist_ma200:+.1f}%)와 **초고변동성**(MDD {mdd_pct:.1f}%) 구간입니다. "
+                f"절대 한 번에 사지 말고 **계좌의 {w_lbl} 이하로 4~5회 느린 분할**만 고려하세요."
             )
-            split_plan = f"계좌 최대 {rec_max_w:.0f}% 이내 · 4~5회 느린 분할 (1차 정찰병 20% → 추세 회복 확인 후 추가)"
+            split_plan = f"계좌 최대 {w_lbl} 이내 · 4~5회 느린 분할 (1차 정찰병 20% → 추세 회복 확인 후 추가)"
         elif g4_st == "fail":
             action_headline = (
-                f"**{display_name}**은(는) 펀더멘털 대비 저평가 구간이나 아직 **장기 하락 추세(200일선 {dist_ma200:+.1f}%)** 안에 있습니다. "
+                f"**{display_name}** 종목은 {val_phrase2} 아직 **장기 하락 추세**(200일선 {dist_ma200:+.1f}%) 안에 있습니다. "
                 "바닥 확인 전 몰빵은 위험하며 소액 정찰병 후 20일선 안착 시 분할 확대가 안전합니다."
             )
-            split_plan = f"계좌 최대 {rec_max_w:.0f}% 이내 · 3~4회 분할 (1차 정찰병 25% → 20일선 회복 시 추가)"
+            split_plan = f"계좌 최대 {w_lbl} 이내 · 3~4회 분할 (1차 정찰병 25% → 20일선 회복 시 추가)"
         else:
             action_headline = (
-                f"**{display_name}**은(는) 체력·가치는 우수하나 **변동성이 매우 큰 종목(연 {ann_vol:.0f}%, MDD {mdd_pct:.1f}%)**입니다. "
-                f"심리적 흔들림을 막기 위해 반드시 **계좌의 {rec_max_w:.0f}% 이하 소액 + 3~4회 분할**로 접근하세요."
+                f"**{display_name}** 종목은 {val_phrase} **변동성이 매우 큰 종목** (연 {ann_vol:.0f}%, MDD {mdd_pct:.1f}%)입니다. "
+                f"심리적 흔들림을 막기 위해 반드시 **계좌의 {w_lbl} 이하 소액 + 3~4회 분할**로 접근하세요."
             )
-            split_plan = f"계좌 최대 {rec_max_w:.0f}% 이내 · 3~4회 분할 (한 번에 25~30%씩 분산 진입)"
+            split_plan = f"계좌 최대 {w_lbl} 이내 · 3~4회 분할 (한 번에 25~30%씩 분산 진입)"
     elif (
         g1_st == "pass"
         and g2_st != "fail"
@@ -374,6 +393,7 @@ def build_buy_decision(
         and pass_cnt >= 3
         and unknown_cnt <= 1
     ):
+        w_lbl = _fmt_w(rec_max_w)
         # 매크로가 현금 방어장(권장 주식비중 <= 50%)이면 개별주 '즉시 매수 적합' 대신 '우량주·소액 분할'로 자동 연동 (신호 충돌 차단!)
         if macro_tight:
             action_code = "CAUTION_SPLIT"
@@ -381,29 +401,29 @@ def build_buy_decision(
             action_color = "#D97706"
             eq_w_txt = f"{int(macro_eq_w)}%" if _is_valid_num(macro_eq_w) else "50% 이하"
             action_headline = (
-                f"**{display_name}** 자체는 **5대 관문 중 {pass_cnt}개 통과**한 우량 종목이지만, "
-                f"오늘 글로벌 매크로가 **현금 방어장(권장 주식비중 {eq_w_txt})**입니다. "
-                f"큰 비중 진입을 피하고 계좌의 **{rec_max_w:.0f}% 이하 소액**으로 3~4회 천천히 분할하세요."
+                f"**{display_name}** 종목 자체는 **5대 관문 중 {pass_cnt}개 통과**한 우량 종목이지만, "
+                f"오늘 글로벌 매크로가 **현금 방어장** (권장 주식비중 {eq_w_txt})입니다. "
+                f"큰 비중 진입을 피하고 계좌의 **{w_lbl} 이하 소액**으로 3~4회 천천히 분할하세요."
             )
-            split_plan = f"시장 방어장 연동 · 계좌 최대 {rec_max_w:.0f}% 이하 소액 3~4회 느린 분할"
+            split_plan = f"시장 방어장 연동 · 계좌 최대 {w_lbl} 이하 소액 3~4회 느린 분할"
         else:
             action_code = "BUY_SPLIT"
             action_badge = "🟢 분할 매수 적합 구간"
             action_color = "#059669"
             action_headline = (
-                f"**{display_name}**은(는) **5대 관문 중 {pass_cnt}개 통과 · 결격 0건**으로 체력·추세·변동성 균형이 우수합니다. "
-                f"계좌의 **{rec_max_w:.0f}% 이하** 범위에서 2~3회 분할 매수를 고려할 수 있습니다."
+                f"**{display_name}** 종목은 **5대 관문 중 {pass_cnt}개 통과 · 결격 0건**으로 체력·추세·변동성 균형이 우수합니다. "
+                f"계좌의 **{w_lbl} 이하** 범위에서 2~3회 분할 매수를 고려할 수 있습니다."
             )
-            split_plan = f"계좌 최대 {rec_max_w:.0f}% 이내 · 2~3회 분할 매수 (1차 40% → 눌림목 30% → 추세 유지 30%)"
+            split_plan = f"계좌 최대 {w_lbl} 이내 · 2~3회 분할 매수 (1차 40% → 눌림목 30% → 추세 유지 30%)"
     else:
         action_code = "WATCH"
         action_badge = "🔵 조건부 관심 · 선별 관찰"
         action_color = "#2563EB"
         action_headline = (
-            f"**{display_name}**은(는) 치명적 위험은 없으나 일부 관문({pass_cnt}/5 통과)이 아직 완벽히 정렬되지 않았습니다. "
+            f"**{display_name}** 종목은 치명적 위험은 없으나 일부 관문({pass_cnt}/5 통과)이 아직 완벽히 정렬되지 않았습니다. "
             "아래 확인 조건(트리거) 충족 여부를 보며 소액 분할 또는 관심종목 관찰이 합리적입니다."
         )
-        split_plan = f"관심 관찰 우선 (진입 시 계좌 {min(rec_max_w, 10.0):.0f}% 이하 소액 3회 분할)"
+        split_plan = f"관심 관찰 우선 (진입 시 계좌 {_fmt_w(min(rec_max_w, 10.0))} 이하 소액 3회 분할)"
 
     # ── 7. 신호 충돌 자동 해석 (개인투자자가 가장 헷갈리는 지점 콕 집기) ─────
     conflicts: list[str] = []
@@ -492,8 +512,11 @@ def build_buy_decision(
         holder_badge = "🔴 보유자: 매도 · 손절 정리 검토"
         holder_action = "펀더멘털·재무 결격 신호가 발생했습니다. 본전 생각(처분 효과)에 버티기보다 비중 축소·정리를 우선 검토하세요."
     elif rule2_trim and rule3_trail:
-        holder_badge = "🟠 보유자: 비중 50% 축소 · 리스크 방어"
-        holder_action = f"200일 장기 추세선({dist_ma200:+.1f}%)과 수익보호 트레일링 스탑({_fmt_px(trail_stop, ccy)})을 모두 이탈했습니다. 절반 이상 현금화로 원금을 지키세요."
+        holder_badge = "🟠 보유자: 큰 비중 축소(50% 현금화) · 추세 이탈 방어"
+        holder_action = (
+            f"200일 장기 추세선({dist_ma200:+.1f}%)과 수익보호 트레일링 스탑({_fmt_px(trail_stop, ccy)})을 모두 이탈했습니다. "
+            "신규 진입자는 바닥 확인 전 소액 정찰병만 대기하는 구간이며, 이미 큰 비중을 들고 있다면 절반 이상 현금화로 원금을 지키세요."
+        )
     elif rule2_trim or g3_st == "fail":
         holder_badge = "🟡 보유자: 일부 분할 익절 · 추세 경계"
         holder_action = "일부 과열 또는 장기 추세선 아래 조정 구간입니다. 전량 매도보다 20~30% 분할 익절 또는 월말 200일선 안착 여부를 점검하세요."

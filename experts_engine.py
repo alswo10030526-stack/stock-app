@@ -184,7 +184,13 @@ def build_expert_result(
 ) -> dict:
     raw_score = sum(c[0] for c in checks)
     eval_max = sum(c[1] for c in checks)
-    final_score = round((raw_score / eval_max) * 100) if eval_max >= 40 else round(raw_score)
+    if eval_max >= 40:
+        raw_scaled = round((raw_score / eval_max) * 100)
+        # 데이터 반영률이 낮을수록(예: 60%) 적은 항목 만점으로 100점 포화되는 현상 방지 상한 캡
+        cov_cap = 100 if eval_max >= 78 else min(100, round(65 + eval_max * 0.45))
+        final_score = min(raw_scaled, cov_cap)
+    else:
+        final_score = round(raw_score)
 
     risk_raw = sum(c[0] for c in checks if c[2])
     risk_max = sum(c[1] for c in checks if c[2])
@@ -263,7 +269,7 @@ def evaluate_all_experts(m: dict, use_ttm: bool = True) -> list[dict]:
         "경쟁 강도가 높아 마진 방어력이 다소 약합니다.",
         "본업 수익성이 낮거나 적자 구조입니다.",
     ), sub_note=opm_note))
-    c.append(streak_check(d, "잉여현금흐름(FCF) 지속성", m.get("fcf_pos_cnt", 0), m.get("fcf_tot_cnt", 0), 20,
+    c.append(streak_check(d, "잉여현금흐름 4년 연속성 (흑자 연수)", m.get("fcf_pos_cnt", 0), m.get("fcf_tot_cnt", 0), 20,
         "매년 설비투자 후에도 주주 몫의 실제 현금이 꾸준히 쌓이는 우량 구조입니다.",
         "대부분 흑자이나 특정 연도에 자본지출 부담으로 현금이 줄었습니다.",
         "현금 유출이 잦아 자본 지출 부담이 큰 구조입니다."))
@@ -831,7 +837,7 @@ def evaluate_all_experts(m: dict, use_ttm: bool = True) -> list[dict]:
         "차입금 비중이 다소 높아 금리·업황 변동 시 주의가 필요합니다.",
         "높은 레버리지로 사이클 하강 시 리스크가 큽니다.",
     ), sub_note=dte_note, is_risk=True))
-    c.append(streak_check(d, "잉여현금흐름(FCF) 지속성", m.get("fcf_pos_cnt", 0), m.get("fcf_tot_cnt", 0), 15,
+    c.append(streak_check(d, "잉여현금흐름 4년 연속성 (흑자 연수)", m.get("fcf_pos_cnt", 0), m.get("fcf_tot_cnt", 0), 15,
         "업황 사이클 전반에 걸쳐 안정적으로 잉여현금을 창출했습니다.",
         "대부분 흑자이나 특정 연도에 투자 부담으로 변동이 있었습니다.",
         "현금 유출이 잦아 사이클 변동 리스크가 큽니다.", is_risk=True))
@@ -905,7 +911,7 @@ def evaluate_all_experts(m: dict, use_ttm: bool = True) -> list[dict]:
         "하드웨어·원가 비중이 다소 높은 편입니다.",
         "저마진 구조로 혁신 프리미엄을 받기 어렵습니다.",
     ), sub_note=gm_note))
-    c.append(streak_check(d, "잉여현금흐름(FCF) 지속성 (생존 검증)", m.get("fcf_pos_cnt", 0), m.get("fcf_tot_cnt", 0), 15,
+    c.append(streak_check(d, "잉여현금흐름 4년 연속성 (생존 검증)", m.get("fcf_pos_cnt", 0), m.get("fcf_tot_cnt", 0), 15,
         "단순 테마가 아니라 매년 실제 현금을 벌어들이는 검증된 성장 리더입니다.",
         "대체로 흑자이나 일부 연도에 대규모 투자로 현금이 줄었습니다.",
         "지속적 현금 소진으로 유상증자·금리 상승 리스크가 큽니다.", is_risk=True))

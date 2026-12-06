@@ -809,12 +809,29 @@ def compute_portfolio_simulation(tickers_with_names: list[tuple[str, str]]) -> d
     corr_disp.columns = disp_names
     corr_disp = corr_disp.round(2)
 
+    # 최대 상관계수 쌍(집중 위험) 함께 점검해 '평균의 함정' 방지
+    max_corr = -1.0
+    max_pair_a, max_pair_b = "", ""
+    c_vals = corr_disp.values
+    for i in range(n_st):
+        for j in range(i + 1, n_st):
+            cv = float(c_vals[i, j])
+            if cv > max_corr:
+                max_corr = cv
+                max_pair_a, max_pair_b = disp_names[i], disp_names[j]
+    max_pair_str = f"{max_pair_a}↔{max_pair_b}" if max_pair_a else ""
+
     if avg_corr >= 0.55:
         corr_verdict = f"🚨 착각 분산 경보 (평균 상관계수 {avg_corr:.2f} — 같은 방향으로 함께 떨어지는 사실상 몰빵 구조!)"
+    elif max_corr >= 0.65:
+        corr_verdict = (
+            f"🟡 부분 집중 주의 (평균 상관계수 {avg_corr:.2f} · ⚠️ 최대 동조 쌍: "
+            f"{max_pair_str} {max_corr:.2f} — 두 종목은 하락장에 동시 급락 위험)"
+        )
     elif avg_corr >= 0.30:
         corr_verdict = f"🟡 보통 분산 (평균 상관계수 {avg_corr:.2f} — 이종 업종 또는 금·미국채 추가 시 방어력 향상)"
     else:
-        corr_verdict = f"🟢 우수한 진짜 분산 (평균 상관계수 {avg_corr:.2f} — 하락장에서 서로 완충 작용 우수)"
+        corr_verdict = f"🟢 우수한 진짜 분산 (평균 상관계수 {avg_corr:.2f} · 최대 쌍 {max_corr:.2f} — 하락장에서 서로 완충 작용 우수)"
 
     # 2) 월간 리밸런싱 포트폴리오 시뮬레이터
     def _sim_port(cols: list[str], weights: list[float]) -> dict:
@@ -915,6 +932,8 @@ def compute_portfolio_simulation(tickers_with_names: list[tuple[str, str]]) -> d
         "ok": True,
         "period_label": period_label,
         "avg_corr": round(avg_corr, 2),
+        "max_corr": round(max_corr, 2),
+        "max_pair": max_pair_str,
         "corr_verdict": corr_verdict,
         "corr_df": corr_disp,
         "summary_df": pd.DataFrame(rows),
@@ -1226,7 +1245,7 @@ def compute_beginner_risk_simulation(
         else:
             risk_word = "상대적으로 흔들림이 완만한 편인 종목"
         takeaways.append(
-            f"1,000만 원을 한 번에 넣으면 1년 안에 `-20%` 이상 큰 폭락을 겪을 확률이 **{drop20_ls_pct:.1f}%**로, **{risk_word}**입니다."
+            f"1,000만 원을 한 번에 넣으면 1년 안에 `-20%` 이상 큰 폭락을 겪을 확률이 **{drop20_ls_pct:.1f}%** — **{risk_word}**입니다."
         )
 
     if dca_stats.get("has_rolling") and drop20_ls_pct is not None and drop20_dca_pct is not None:
@@ -1234,7 +1253,7 @@ def compute_beginner_risk_simulation(
         diff_bal = dca_stats["worst_10m"] - ls_stats["worst_10m"]
         if diff_d20 >= 2.0 or diff_bal >= 20:
             takeaways.append(
-                f"**6개월 분할 매수**로 나눠 사면 `-20%` 급락 확률이 **{drop20_ls_pct:.1f}% → {drop20_dca_pct:.1f}%**(`-{max(diff_d20, 0):.1f}%p`)로 줄고, "
+                f"**6개월 분할 매수** 전략을 쓰면 `-20%` 급락 확률이 **{drop20_ls_pct:.1f}% → {drop20_dca_pct:.1f}%** (`-{max(diff_d20, 0):.1f}%p`)로 줄고, "
                 f"최악 시점 잔고도 **{ls_stats['worst_10m']:,}만 원 → {dca_stats['worst_10m']:,}만 원**으로 지켰습니다."
             )
 
