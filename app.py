@@ -26,6 +26,7 @@ def _reload_stale_local_modules() -> None:
         "free_data_providers",
         "leading_indicators",
         "market_insights",
+        "dividend_engine",
         "decision_engine",
         "quant_engine",
     )
@@ -74,6 +75,15 @@ from market_insights import (
     compute_competition_moat_score,
     evaluate_moat_and_quality_report,
 )
+from dividend_engine import (
+    DIVIDEND_CATALOG,
+    TOP100_KR_DIVIDEND,
+    TOP100_US_DIVIDEND,
+    analyze_dividend_profile,
+    fetch_dividend_catalog_live,
+    fetch_top100_dividend_board,
+    simulate_dividend_growth,
+)
 from decision_engine import build_buy_decision
 from quant_engine import (
     compute_altman_z_score,
@@ -84,7 +94,7 @@ from quant_engine import (
     compute_stock_defense_backtest,
 )
 
-for _mname in ("experts_engine", "free_data_providers", "leading_indicators", "market_insights", "decision_engine", "quant_engine"):
+for _mname in ("experts_engine", "free_data_providers", "leading_indicators", "market_insights", "dividend_engine", "decision_engine", "quant_engine"):
     _mobj = sys.modules.get(_mname)
     _mfile = getattr(_mobj, "__file__", None) if _mobj is not None else None
     if _mobj is not None and _mfile and os.path.exists(_mfile) and getattr(_mobj, "__agy_loaded_mtime__", None) is None:
@@ -289,6 +299,7 @@ KR_STOCK_CATALOG: list[tuple[str, str, list[str]]] = [
     ("000100.KS", "유한양행", ["유한양행"]),
     ("005385.KS", "현대차우", ["현대차우"]),
     ("005387.KS", "현대차2우B", ["현대차2우B"]),
+    ("088980.KS", "맥쿼리인프라", ["맥쿼리인프라", "맥쿼리"]),
     # 코스닥 주요 대형주
     ("196170.KQ", "알테오젠", ["알테오젠"]),
     ("247540.KQ", "에코프로비엠", ["에코프로비엠"]),
@@ -355,6 +366,14 @@ GLOBAL_STOCK_ALIASES: list[tuple[str, str, list[str]]] = [
     ("ARM", "암 홀딩스 (ARM)", ["암홀딩스"]),
     ("NVO", "노보노디스크 (Novo Nordisk)", ["노보노디스크"]),
     ("SCHD", "슈왑 미국배당 ETF (SCHD)", ["슈드"]),
+    ("VIG", "뱅가드 배당성장 ETF (VIG)", ["뱅가드배당성장"]),
+    ("DGRO", "아이셰어즈 배당성장 ETF (DGRO)", ["디그로"]),
+    ("JEPI", "JP모건 배당프리미엄 ETF (JEPI)", ["제피"]),
+    ("JEPQ", "JP모건 나스닥배당 ETF (JEPQ)", ["제피큐"]),
+    ("ABBV", "애브비 (AbbVie)", ["애브비", "ABBVIE"]),
+    ("HD", "홈디포 (Home Depot)", ["홈디포", "HOMEDEPOT"]),
+    ("MAIN", "메인스트리트캐피탈 (Main Street)", ["메인스트리트캐피탈", "메인스트리트"]),
+    ("VZ", "버라이즌 (Verizon)", ["버라이즌", "VERIZON"]),
 ]
 
 NAME_TO_TICKER: dict[str, tuple[str, str]] = {}
@@ -1306,6 +1325,20 @@ def fetch_peer_snapshot(raw_queries: list[str]) -> pd.DataFrame:
         except Exception:
             continue
     return pd.DataFrame(rows)
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def get_cached_dividend_catalog_live(category: str) -> pd.DataFrame:
+    return fetch_dividend_catalog_live(category)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_cached_top100_dividend_board(market: str) -> pd.DataFrame:
+    return fetch_top100_dividend_board(market)
+
+
+def get_cached_top50_dividend_board(market: str) -> pd.DataFrame:
+    return get_cached_top100_dividend_board(market).head(50).reset_index(drop=True)
 
 
 def extract_dated_series(df: pd.DataFrame, candidates: list[str]) -> pd.Series:
@@ -2848,6 +2881,383 @@ def make_moat_margin_trend_chart(trend_df: pd.DataFrame, is_bank: bool = False):
     )
 
 
+def make_dividend_history_chart(annual_df: pd.DataFrame, currency: str):
+    """연도별 주당 배당금(DPS) 성장 추이 막대 차트"""
+    if annual_df is None or not isinstance(annual_df, pd.DataFrame) or annual_df.empty:
+        return None
+    sub = annual_df[annual_df["연간배당금_숫자"].notna()].copy()
+    if sub.empty:
+        return None
+    c = (currency or "USD").upper()
+    sub["라벨"] = sub["연간배당금_숫자"].apply(
+        lambda x: f"{float(x):,.0f}" if c == "KRW" else (f"${float(x):.2f}" if float(x) >= 0.1 else f"${float(x):.3f}")
+    )
+    sub["구분색"] = sub["비고"].apply(lambda x: "올해 진행중" if "진행중" in str(x) else "연간 지급액")
+    order = list(sub["연도"])
+    y_max = float(sub["연간배당금_숫자"].max())
+    base = alt.Chart(sub).encode(
+        x=alt.X("연도:N", sort=order, title=None, axis=alt.Axis(labelAngle=0)),
+        y=alt.Y("연간배당금_숫자:Q", title=f"연간 주당 배당금 ({c})", scale=alt.Scale(domain=[0, max(y_max * 1.18, 0.01)])),
+        color=alt.Color(
+            "구분색:N",
+            scale=alt.Scale(domain=["연간 지급액", "올해 진행중"], range=["#10B981", "#94A3B8"]),
+            legend=alt.Legend(orient="top", title=None),
+        ),
+        tooltip=[
+            alt.Tooltip("연도:N", title="연도"),
+            alt.Tooltip("라벨:N", title="연간 주당배당금"),
+            alt.Tooltip("지급횟수:N", title="지급횟수"),
+            alt.Tooltip("비고:N", title="상태"),
+        ],
+    )
+    bars = base.mark_bar(cornerRadiusTopLeft=4, cornerRadiusTopRight=4, size=26)
+    labels = base.mark_text(dy=-8, fontSize=11, fontWeight="bold").encode(text="라벨:N")
+    return (bars + labels).properties(title=f"연도별 주당 배당금(DPS) 성장 추이 ({c})", height=265)
+
+
+def make_dividend_sim_chart(proj_df: pd.DataFrame):
+    """내 투자금 기준 1~10년차 예상 연간 배당금(만 원) 성장 차트"""
+    if proj_df is None or not isinstance(proj_df, pd.DataFrame) or proj_df.empty:
+        return None
+    sub = proj_df.copy()
+    sub["라벨"] = sub["예상 연간 배당금(만 원)"].apply(lambda x: f"{float(x):,.1f}만")
+    order = list(sub["연차"])
+    y_max = float(sub["예상 연간 배당금(만 원)"].max())
+    base = alt.Chart(sub).encode(
+        x=alt.X("연차:N", sort=order, title=None, axis=alt.Axis(labelAngle=0)),
+        y=alt.Y("예상 연간 배당금(만 원):Q", title="예상 연간 배당금 (만 원)", scale=alt.Scale(domain=[0, max(y_max * 1.2, 1.0)])),
+        tooltip=[
+            alt.Tooltip("연차:N", title="보유 기간"),
+            alt.Tooltip("예상 연간 배당금(만 원):Q", title="연간 배당금(만 원)", format=",.1f"),
+            alt.Tooltip("월 환산(만 원):Q", title="월 환산(만 원)", format=",.2f"),
+            alt.Tooltip("원금 대비 배당률(YOC %):Q", title="원금 대비 배당률(YOC %)", format=".2f"),
+        ],
+    )
+    bars = base.mark_bar(color="#2563EB", cornerRadiusTopLeft=4, cornerRadiusTopRight=4, size=24)
+    labels = base.mark_text(dy=-8, fontSize=10, fontWeight="bold").encode(text="라벨:N")
+    return (bars + labels).properties(title="1~10년 보유 시 예상 연간 배당금 성장 추이 (배당 재투자 제외 보수 추정)", height=235)
+
+
+def _render_dividend_simulator_body(ticker: str, display_name: str, div_yield_pct: float, eff_cagr: float | None):
+    c_in1, c_in2 = st.columns([1.4, 1.0], vertical_alignment="bottom")
+    with c_in1:
+        inv_man = st.number_input(
+            "투자 금액 (만 원)",
+            min_value=100,
+            max_value=100000,
+            value=1000,
+            step=100,
+            key=f"div_sim_inv_{ticker}",
+        )
+    with c_in2:
+        after_tax = st.toggle(
+            "배당소득세 15.4% 차감 (세후 실수령 기준)",
+            value=True,
+            key=f"div_sim_tax_{ticker}",
+        )
+
+    sim = simulate_dividend_growth(
+        invest_manwon=float(inv_man),
+        div_yield_pct=float(div_yield_pct),
+        div_cagr_pct=eff_cagr,
+        after_tax=bool(after_tax),
+    )
+    tax_lbl = "세후 실수령" if sim["after_tax"] else "세전"
+    if hasattr(st, "grid"):
+        with st.grid(4, min_column_width=145, gap="small"):
+            st.metric(
+                f"1년차 예상 배당 ({tax_lbl})",
+                f"연 {sim['y1_annual']:,.1f}만 원",
+                f"월 약 {sim['y1_monthly']:,.2f}만 원",
+                delta_color="off",
+                border=True,
+                height="stretch",
+            )
+            st.metric(
+                "5년차 예상 연 배당금",
+                f"연 {sim['y5_annual']:,.1f}만 원",
+                f"원금 대비 배당률(YOC) {sim['y5_yoc']:.2f}%",
+                delta_color="off",
+                border=True,
+                height="stretch",
+            )
+            st.metric(
+                "10년차 예상 연 배당금",
+                f"연 {sim['y10_annual']:,.1f}만 원",
+                f"원금 대비 배당률(YOC) {sim['y10_yoc']:.2f}%",
+                delta_color="off",
+                border=True,
+                height="stretch",
+            )
+            st.metric(
+                "10년 누적 예상 배당 합계",
+                f"총 {sim['cum_10y']:,.1f}만 원",
+                f"투자금의 {sim['cum_10y'] / sim['invest_manwon'] * 100.0:.1f}% 현금 회수",
+                delta_color="off",
+                border=True,
+                height="stretch",
+            )
+    else:
+        s1, s2, s3, s4 = st.columns(4)
+        s1.metric(f"1년차 ({tax_lbl})", f"{sim['y1_annual']:,.1f}만 원")
+        s2.metric("5년차 연 배당", f"{sim['y5_annual']:,.1f}만 원")
+        s3.metric("10년차 연 배당", f"{sim['y10_annual']:,.1f}만 원")
+        s4.metric("10년 누적 배당", f"{sim['cum_10y']:,.1f}만 원")
+
+    c_sim = make_dividend_sim_chart(sim["proj_df"])
+    if c_sim is not None:
+        st.altair_chart(c_sim, width="stretch")
+
+    cap_note = " (과장 방지를 위해 연 12% 상한 적용)" if sim["was_capped"] else ""
+    st.caption(
+        f"※ {display_name} 현재 배당수익률 `{div_yield_pct:.2f}%` · 적용 배당성장률 `연 {sim['used_growth_pct']:.1f}%`{cap_note} 기준. "
+        "실제 미래 배당금·주가·환율 변동에 따라 달라질 수 있으며 배당 재투자(DRIP) 복리 효과는 포함하지 않은 보수적 계산입니다."
+    )
+
+
+if hasattr(st, "fragment"):
+    render_dividend_simulator = st.fragment(_render_dividend_simulator_body)
+else:
+    render_dividend_simulator = _render_dividend_simulator_body
+
+
+def _render_top100_dividend_board_body(auto_load: bool = True):
+    st.markdown("### 📋 국내 · 미국 배당주 TOP 100 한눈에 모아보기")
+    st.caption(
+        "탭을 열면 별도 클릭 없이 바로 **배당률 · 5년 배당성장률 · 배당횟수 · 시가총액 · 영업이익률 · 현금안전도**를 자동으로 불러옵니다. "
+        "*(배당+성장(차우더) = 배당률 + 5년 배당성장률 합산 점수)*"
+    )
+
+    mkt_opts = ["🇺🇸 미국 배당주 TOP 100", "🇰🇷 국내 배당주 TOP 100"]
+    if hasattr(st, "segmented_control"):
+        sel_mkt_lbl = st.segmented_control(
+            "시장 선택",
+            mkt_opts,
+            default=mkt_opts[0],
+            key="top100_div_market_sel",
+            label_visibility="collapsed",
+        )
+    else:
+        sel_mkt_lbl = st.radio(
+            "시장 선택",
+            mkt_opts,
+            horizontal=True,
+            key="top100_div_market_sel",
+            label_visibility="collapsed",
+        )
+    if not sel_mkt_lbl:
+        sel_mkt_lbl = mkt_opts[0]
+
+    mkt_code = "KR" if "국내" in sel_mkt_lbl else "US"
+    base_items = TOP100_KR_DIVIDEND if mkt_code == "KR" else TOP100_US_DIVIDEND
+    state_loaded_key = f"top100_div_loaded_{mkt_code}"
+
+    should_load = bool(auto_load or st.session_state.get(state_loaded_key))
+
+    top_l, top_r = st.columns([3.5, 1.3], vertical_alignment="center")
+    with top_l:
+        if should_load:
+            st.caption("⚡ 실시간 조회 후 **1시간 동안 캐시**되어 정렬·필터·검색이 즉시 반응합니다. (Yahoo 차단 시 네이버 자동 폴백)")
+        else:
+            st.caption("구버전 환경에서는 아래 버튼을 눌러 100종목 실시간 지표를 한 번에 불러오세요.")
+    with top_r:
+        btn_lbl = "🔄 최신화 새로고침" if should_load else "🚀 실시간 100종목 불러오기"
+        if st.button(btn_lbl, key=f"btn_load_top100_{mkt_code}", type="primary" if not should_load else "secondary", width="stretch"):
+            if should_load:
+                get_cached_top100_dividend_board.clear()
+            st.session_state[state_loaded_key] = True
+            should_load = True
+
+    if should_load:
+        with st.spinner(f"{sel_mkt_lbl} 실시간 배당률·배당성장률·시가총액·영업이익률·현금안전도를 불러오는 중... (최초 약 10~18초)"):
+            raw_df = get_cached_top100_dividend_board(mkt_code)
+
+        if raw_df is None or raw_df.empty:
+            st.warning("실시간 데이터를 일시적으로 불러오지 못했습니다. 우측 '최신화 새로고침' 버튼으로 다시 시도해 주세요.")
+            return
+
+        # 상단 4대 요약 KPI 카드
+        valid_y = raw_df[raw_df["_yield"] > 0]
+        valid_g = raw_df[raw_df["_growth"] > -500]
+        green_cnt = int((raw_df["안전등급"] == "🟢 우량").sum())
+        avg_y = float(valid_y["_yield"].mean()) if not valid_y.empty else 0.0
+        top_y_row = valid_y.sort_values("_yield", ascending=False).iloc[0] if not valid_y.empty else None
+        avg_g = float(valid_g["_growth"].mean()) if not valid_g.empty else 0.0
+        top_g_row = valid_g.sort_values("_growth", ascending=False).iloc[0] if not valid_g.empty else None
+        cash_safe_cnt = int((raw_df["_cash_grade"] >= 3).sum())
+
+        if hasattr(st, "grid"):
+            with st.grid(4, min_column_width=145, gap="small"):
+                st.metric(
+                    "조회 완료 배당주",
+                    f"{len(raw_df)}종목",
+                    f"🟢 안전우량 {green_cnt}개 · 현금안전 {cash_safe_cnt}개",
+                    delta_color="off",
+                    border=True,
+                    height="stretch",
+                )
+                st.metric(
+                    "TOP 100 평균 배당률",
+                    f"{avg_y:.2f}%",
+                    f"최고: {top_y_row['종목']} ({top_y_row['배당률']})" if top_y_row is not None else "-",
+                    delta_color="off",
+                    border=True,
+                    height="stretch",
+                )
+                st.metric(
+                    "평균 5년 배당성장률",
+                    f"{avg_g:+.1f}%",
+                    f"최고: {top_g_row['종목']} ({top_g_row['배당성장률(5년)']})" if top_g_row is not None else "-",
+                    delta_color="off",
+                    border=True,
+                    height="stretch",
+                )
+                st.metric(
+                    "월·분기 배당 비중",
+                    f"{int((raw_df['_freq_n'] >= 4).sum())} / {len(raw_df)}개",
+                    f"월배당 {int((raw_df['_freq_n'] >= 12).sum())}개 · 분기 {int((raw_df['_freq_n'] == 4).sum())}개",
+                    delta_color="off",
+                    border=True,
+                    height="stretch",
+                )
+        else:
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric("조회 종목", f"{len(raw_df)}개")
+            k2.metric("평균 배당률", f"{avg_y:.2f}%")
+            k3.metric("평균 5년 성장률", f"{avg_g:+.1f}%")
+            k4.metric("현금안전(초안전+안전)", f"{cash_safe_cnt}개")
+
+        # 필터 · 정렬 컨트롤 바
+        f1, f2, f3 = st.columns([1.45, 1.45, 1.1])
+        with f1:
+            flt_mode = st.selectbox(
+                "배당주 필터",
+                [
+                    "전체 100종목 보기",
+                    "🟢 배당 안전등급(우량)만",
+                    "🟢 현금 초안전·안전만",
+                    "💰 고배당주 (배당률 4% 이상)",
+                    "🌱 배당성장주 (5년 연 5% 이상)",
+                    "📅 월배당 · 분기배당만",
+                ],
+                key=f"top100_flt_{mkt_code}",
+            )
+        with f2:
+            sort_mode = st.selectbox(
+                "정렬 기준",
+                [
+                    "배당률 높은 순",
+                    "5년 배당성장률 높은 순",
+                    "배당+성장(차우더) 높은 순",
+                    "현금안전도 높은 순",
+                    "시가총액 큰 순",
+                    "영업이익률 높은 순",
+                ],
+                key=f"top100_sort_{mkt_code}",
+            )
+        with f3:
+            kw_flt = st.text_input(
+                "종목 · 섹터 검색",
+                value="",
+                placeholder="예: 금융, 리츠, 코카, 삼성...",
+                key=f"top100_kw_{mkt_code}",
+            )
+
+        view_df = raw_df.copy()
+        if flt_mode == "🟢 배당 안전등급(우량)만":
+            view_df = view_df[view_df["안전등급"] == "🟢 우량"]
+        elif flt_mode == "🟢 현금 초안전·안전만":
+            view_df = view_df[view_df["_cash_grade"] >= 3]
+        elif flt_mode == "💰 고배당주 (배당률 4% 이상)":
+            view_df = view_df[view_df["_yield"] >= 4.0]
+        elif flt_mode == "🌱 배당성장주 (5년 연 5% 이상)":
+            view_df = view_df[view_df["_growth"] >= 5.0]
+        elif flt_mode == "📅 월배당 · 분기배당만":
+            view_df = view_df[view_df["_freq_n"] >= 4]
+
+        if kw_flt.strip():
+            kw_lo = kw_flt.strip().lower()
+            mask_kw = (
+                view_df["종목"].astype(str).str.lower().str.contains(kw_lo, na=False)
+                | view_df["티커"].astype(str).str.lower().str.contains(kw_lo, na=False)
+                | view_df["섹터"].astype(str).str.lower().str.contains(kw_lo, na=False)
+                | view_df["배당유형"].astype(str).str.lower().str.contains(kw_lo, na=False)
+            )
+            view_df = view_df[mask_kw]
+
+        sort_col_map = {
+            "배당률 높은 순": "_yield",
+            "5년 배당성장률 높은 순": "_growth",
+            "배당+성장(차우더) 높은 순": "_chowder",
+            "현금안전도 높은 순": "_cash_grade",
+            "시가총액 큰 순": "_mcap",
+            "영업이익률 높은 순": "_opm",
+        }
+        s_col = sort_col_map.get(sort_mode, "_yield")
+        if s_col == "_cash_grade":
+            view_df = view_df.sort_values(["_cash_grade", "_cash"], ascending=[False, False])
+        elif s_col in view_df.columns:
+            view_df = view_df.sort_values(s_col, ascending=False)
+
+        view_df = view_df.reset_index(drop=True)
+        view_df.insert(0, "순위", [f"{i + 1}위" for i in range(len(view_df))])
+
+        show_cols = [
+            "순위", "안전등급", "종목", "배당률", "배당성장률(5년)", "배당횟수",
+            "시가총액", "영업이익률", "현금안전도", "현금보유(차입대비)",
+            "배당성향", "연속배당", "배당+성장(차우더)", "배당유형", "PER", "현재가",
+        ]
+        show_cols = [c for c in show_cols if c in view_df.columns]
+        st.caption(f"표시 중: **`{len(view_df)}종목`** / 전체 100종목 · 컬럼 헤더를 클릭해 바로 정렬할 수 있습니다.")
+        st.dataframe(view_df[show_cols], width="stretch", hide_index=True, height=620)
+
+        st.caption(
+            "💡 **쉬운 지표 가이드:** **`현금안전도`**는 단순 금액이 아니라 *현금 ÷ 총차입금*으로 안전 여부를 바로 판정합니다 "
+            "(`🟢 초안전`=빚보다 현금이 많음 · `🟢 안전`=차입금의 40%↑ 현금 보유 · `🟡 보통`=15~39% · `🔴 주의`=15% 미만 고부채).  "
+            "**`배당+성장(차우더)`**는 **현재 배당률 + 5년 연평균 배당성장률**을 더한 점수로, 고배당주와 배당성장주를 한 기준으로 비교합니다 (고배당 12점↑ · 저배당성장 15점↑이면 합격)."
+        )
+    else:
+        preview_df = pd.DataFrame([
+            {
+                "번호": f"{i + 1}",
+                "배당유형": it["div_type"],
+                "종목": it["name"],
+                "티커": it["ticker"],
+                "섹터": it["sector"],
+                "배당횟수(기본)": it["default_freq"],
+            }
+            for i, it in enumerate(base_items)
+        ])
+        st.dataframe(preview_df, width="stretch", hide_index=True, height=520)
+
+    # 선택한 TOP 100 종목을 상단 정밀 분석기로 바로 이동
+    st.markdown("##### 🔍 목록에서 종목을 골라 상단 24인 대가 · 백테스트 · 배당 정밀 분석으로 바로 이동")
+    pick_labels = [f"{it['name']} ({it['ticker']}) — {it['div_type']}" for it in base_items]
+    jmp_l, jmp_r = st.columns([3.5, 1.3], vertical_alignment="bottom")
+    with jmp_l:
+        chosen_lbl = st.selectbox(
+            "분석할 TOP 100 종목 선택",
+            pick_labels,
+            key=f"top100_jump_sel_{mkt_code}",
+            label_visibility="collapsed",
+        )
+    with jmp_r:
+        if st.button("🔍 이 종목 정밀 분석", key=f"top100_jump_btn_{mkt_code}", type="primary", width="stretch"):
+            idx_pick = pick_labels.index(chosen_lbl)
+            picked = base_items[idx_pick]
+            _on_pick_suggestion(picked["ticker"], picked["name"])
+            if "main_analysis_tabs" in st.session_state:
+                st.session_state["main_analysis_tabs"] = "💵 배당 · 배당성장"
+            _rerun_full_app()
+
+
+if hasattr(st, "fragment"):
+    render_top100_dividend_board = st.fragment(_render_top100_dividend_board_body)
+else:
+    render_top100_dividend_board = _render_top100_dividend_board_body
+render_top50_dividend_board = render_top100_dividend_board
+
+
 def make_5y_defense_chart(eq_df: pd.DataFrame, period_label: str):
     if eq_df is None or eq_df.empty:
         return None
@@ -2941,7 +3351,7 @@ def make_5y_dd_chart(dd_df: pd.DataFrame):
 # 11. 메인 화면(UI) — 19년 검증 매크로 신호등 · 자동완성 검색 · 5대 관문 · 5년 백테스트
 # ─────────────────────────────────────────────────────────────────────────────
 st.title("글로벌 투자 대가 & 백테스트 종목 분석기")
-st.caption("19년 검증 매크로 비중 · 매수 5대 관문 · 5년 자본방어 백테스트 · 24인 대가 · 선행지표 · 독점력·핵심지표")
+st.caption("19년 검증 매크로 비중 · 매수 5대 관문 · 5년 자본방어 백테스트 · 24인 대가 · 선행지표 · 독점력·핵심지표 · 배당·배당성장")
 
 # 세션 상태 초기화
 if "active_query" not in st.session_state:
@@ -3383,6 +3793,8 @@ if ticker:
                 get_cached_kr_supply_trend.clear()
                 get_cached_macro_weather.clear()
                 fetch_peer_snapshot.clear()
+                get_cached_dividend_catalog_live.clear()
+                get_cached_top100_dividend_board.clear()
                 st.rerun()
 
         fetched_at = bundle.get("fetched_at", "-")
@@ -3699,14 +4111,26 @@ if ticker:
                 "최종 매수·매도 결정과 책임은 투자자 본인에게 있습니다."
             )
 
-        tab_scores, tab_backtest, tab_leading, tab_trend, tab_company, tab_moat = st.tabs([
+        _tab_labels = [
             "🏆 24인 대가",
             "🛡️ 5년 백테스트 · 방어",
             "⚡ 선행 · 적정가",
             "📈 3년 · 재무",
             "🏢 기업 · 목표가",
             "👑 독점력 · 시장지위",
-        ])
+            "💵 배당 · 배당성장",
+            "📋 배당주 TOP 100",
+        ]
+        _tabs_lazy_ok = False
+        try:
+            tab_scores, tab_backtest, tab_leading, tab_trend, tab_company, tab_moat, tab_dividend, tab_div_top100 = st.tabs(
+                _tab_labels,
+                key="main_analysis_tabs",
+                on_change="rerun",
+            )
+            _tabs_lazy_ok = True
+        except TypeError:
+            tab_scores, tab_backtest, tab_leading, tab_trend, tab_company, tab_moat, tab_dividend, tab_div_top100 = st.tabs(_tab_labels)
 
         # ═════════════════════════════════════════════════════════════════════
         # [탭 1] 24인 대가·애널리스트 점수 카드 + 리스크 방지 상세 근거 팝업
@@ -4606,3 +5030,207 @@ if ticker:
                         else:
                             show_cols = [c for c in peer_df.columns if c != "시가총액_원본"]
                             st.dataframe(peer_df[show_cols], width="stretch", hide_index=True)
+
+        # ═════════════════════════════════════════════════════════════════════
+        # [탭 7] 배당 · 배당성장 정밀 분석 + 대표 배당주/배당성장주 탐색기
+        # ═════════════════════════════════════════════════════════════════════
+        with tab_dividend:
+            st.markdown(f"### 💵 {display_name} — 배당 · 배당성장 정밀 분석 & 대표 배당주 탐색")
+            st.caption(
+                "현재 조회한 종목의 **배당수익률 · 5년 배당성장률 · 연속 배당 인상 · 배당 컷 방어력 · 10년 배당 시뮬레이션**을 확인하고, "
+                "아래에서 검증된 **미국·한국 대표 배당성장주 · 고배당주 · 배당 ETF**를 한눈에 탐색할 수 있습니다."
+            )
+
+            div_prof = analyze_dividend_profile(
+                ticker=ticker,
+                metrics=metrics,
+                info=info,
+                divs=bundle.get("dividends"),
+                cashflow=bundle.get("cashflow"),
+                financials=bundle.get("financials"),
+                sector=sector,
+                industry=industry,
+            )
+
+            # ── 1) 현재 종목 배당 종합 배너 & 4대 핵심 KPI 카드 ──────────────
+            with st.container(border=True):
+                if div_prof["has_dividend"]:
+                    st.markdown(f"#### {div_prof['category_badge']}  —  배당 매력 **`{div_prof['score']}점 / 100점`**")
+                    st.progress(min(max(div_prof["score"] / 100.0, 0.0), 1.0))
+                else:
+                    st.markdown(f"#### {div_prof['category_badge']}")
+                st.caption(div_prof["category_summary"])
+
+                dy_str = f"{div_prof['div_yield_pct']:.2f}%" if div_prof["div_yield_pct"] is not None else "0.00%"
+                cagr_str = f"{div_prof['eff_cagr']:+.1f}% / 년" if div_prof["eff_cagr"] is not None else "이력 부족"
+                cagr_sub = (
+                    f"연간 주당배당금 {div_prof['ttm_dps_fmt']}"
+                    if div_prof["has_dividend"]
+                    else "배당금 미지급"
+                )
+                streak_str = (
+                    f"{div_prof['streak_inc']}년 연속 인상·유지"
+                    if div_prof["streak_inc"] > 0
+                    else (f"{div_prof['streak_paid']}년 연속 지급" if div_prof["streak_paid"] > 0 else "이력 없음")
+                )
+                streak_sub = (
+                    f"최근 {div_prof['streak_paid']}년 연속 무중단 지급"
+                    if div_prof["streak_paid"] > 0
+                    else "배당 이력 미확인"
+                )
+                if hasattr(st, "grid"):
+                    with st.grid(4, min_column_width=145, gap="small"):
+                        st.metric("현재 배당수익률 (연)", dy_str, div_prof["avg5_note"], delta_color="off", border=True, height="stretch")
+                        st.metric("배당 성장률 (3~5년 CAGR)", cagr_str, cagr_sub, delta_color="off", border=True, height="stretch")
+                        st.metric("배당 지속 · 인상 기록", streak_str, streak_sub, delta_color="off", border=True, height="stretch")
+                        st.metric("배당 지급 주기", div_prof["freq_label"], f"예상 배당월: {div_prof['pay_months']}", delta_color="off", border=True, height="stretch")
+                else:
+                    d1, d2, d3, d4 = st.columns(4)
+                    d1.metric("현재 배당수익률", dy_str)
+                    d2.metric("배당 성장률(CAGR)", cagr_str)
+                    d3.metric("배당 지속 기록", streak_str)
+                    d4.metric("지급 주기", div_prof["freq_label"])
+
+            # ── 2) 연도별 배당금 성장 차트 & 배당 안전성(배당 컷 방어) 점검표 ──
+            if div_prof["has_dividend"]:
+                c_div_hist = make_dividend_history_chart(div_prof["annual_df"], div_prof["currency"])
+                if c_div_hist is not None:
+                    dh_l, dh_r = st.columns([1.05, 1.35])
+                    with dh_l:
+                        with st.container(border=True):
+                            st.altair_chart(c_div_hist, width="stretch")
+                    with dh_r:
+                        with st.container(border=True):
+                            st.markdown("#### 🛡️ 배당 안전성 (배당 컷 방어) 4대 점검")
+                            st.caption("배당률만 보고 샀다가 배당이 삭감(Cut)되는 '고배당 함정'을 거르기 위한 핵심 점검표입니다.")
+                            st.dataframe(div_prof["safety_df"], width="stretch", hide_index=True)
+                else:
+                    with st.container(border=True):
+                        st.markdown("#### 🛡️ 배당 안전성 (배당 컷 방어) 4대 점검")
+                        st.dataframe(div_prof["safety_df"], width="stretch", hide_index=True)
+
+                if not div_prof["recent_df"].empty:
+                    with st.expander("📅 최근 배당 지급 이력 보기 (최근 8회 배당락일 · 주당 지급액)", expanded=False):
+                        st.dataframe(div_prof["recent_df"], width="stretch", hide_index=True)
+
+                # ── 3) 내 투자금 기준 10년 배당성장(YOC) 시뮬레이터 ───────────
+                if div_prof["div_yield_pct"] and div_prof["div_yield_pct"] > 0:
+                    with st.container(border=True):
+                        st.markdown("#### 🧮 내 투자금 예상 배당금 · 10년 배당성장(YOC) 시뮬레이터")
+                        st.caption("금액이나 세후 옵션을 바꿔도 페이지 전체를 다시 불러오지 않고 즉시 계산됩니다.")
+                        render_dividend_simulator(
+                            ticker=ticker,
+                            display_name=display_name,
+                            div_yield_pct=float(div_prof["div_yield_pct"]),
+                            eff_cagr=div_prof["eff_cagr"],
+                        )
+            else:
+                st.info(
+                    f"💡 **{display_name}** — 현재 무배당(또는 극소 배당) 종목입니다. "
+                    "배당 투자 종목을 찾고 계시다면 아래 **대표 배당성장주 · 고배당주 탐색기**에서 종목을 눌러 바로 분석해 보세요!"
+                )
+
+            st.divider()
+
+            # ── 4) 대표 배당성장주 · 고배당주 · 배당 ETF 한눈에 모아보기 ─────
+            st.markdown("### 🏆 대표 배당성장주 · 고배당주 · 배당 ETF 탐색기")
+            st.caption(
+                "미국 배당킹·배당성장 ETF(`SCHD`·`VIG`), 월배당 리츠(`O`·`JEPI`), 한국 밸류업 분기배당주(`KB금융`·`KT&G`)를 모아두었습니다. "
+                "원하는 종목 버튼을 누르면 바로 상단 정밀 분석으로 이동합니다."
+            )
+
+            div_cats = list(DIVIDEND_CATALOG.keys())
+            if hasattr(st, "segmented_control"):
+                sel_div_cat = st.segmented_control(
+                    "배당 카테고리 선택",
+                    div_cats,
+                    default=div_cats[0],
+                    key="div_catalog_cat_sel",
+                    label_visibility="collapsed",
+                )
+            else:
+                sel_div_cat = st.radio(
+                    "배당 카테고리 선택",
+                    div_cats,
+                    horizontal=True,
+                    key="div_catalog_cat_sel",
+                    label_visibility="collapsed",
+                )
+            if not sel_div_cat:
+                sel_div_cat = div_cats[0]
+
+            cat_items = DIVIDEND_CATALOG.get(sel_div_cat) or []
+            live_state_key = f"div_live_loaded_{sel_div_cat}"
+            auto_div_cat = bool(_tabs_lazy_ok and getattr(tab_dividend, "open", False))
+            should_load_div_cat = bool(auto_div_cat or st.session_state.get(live_state_key))
+
+            btn_l, btn_r = st.columns([3.5, 1.3], vertical_alignment="center")
+            with btn_l:
+                st.caption("탭을 열면 실시간 배당률 · 5년 배당성장률 · 배당+성장(차우더)이 자동으로 표시됩니다.")
+            with btn_r:
+                if st.button(
+                    "🔄 최신 새로고침" if should_load_div_cat else "🔄 실시간 조회",
+                    key=f"btn_load_div_live_{sel_div_cat}",
+                    width="stretch",
+                ):
+                    if should_load_div_cat:
+                        get_cached_dividend_catalog_live.clear()
+                    st.session_state[live_state_key] = True
+                    should_load_div_cat = True
+
+            if should_load_div_cat:
+                with st.spinner(f"{sel_div_cat} 실시간 배당률·5년 성장률·주가를 불러오는 중..."):
+                    live_div_df = get_cached_dividend_catalog_live(sel_div_cat)
+                if not live_div_df.empty:
+                    if "차우더 지수" in live_div_df.columns:
+                        live_div_df = live_div_df.rename(columns={"차우더 지수": "배당+성장(차우더)"})
+                    st.dataframe(live_div_df, width="stretch", hide_index=True)
+                else:
+                    st.warning("실시간 배당 지표를 일시적으로 불러오지 못했습니다. 아래 종목 버튼을 눌러 개별 분석해 주세요.")
+            else:
+                static_df = pd.DataFrame([
+                    {
+                        "종목명": it["name"],
+                        "티커": it["ticker"],
+                        "배당 성격": it["style"],
+                        "지급 주기": it["freq"],
+                        "핵심 포인트": it["point"],
+                    }
+                    for it in cat_items
+                ])
+                st.dataframe(static_df, width="stretch", hide_index=True)
+
+            st.markdown("##### 🔍 관심 배당주 클릭해서 바로 정밀 분석하기")
+            if hasattr(st, "grid"):
+                with st.grid(4, min_column_width=150, gap="small"):
+                    for it in cat_items:
+                        st.button(
+                            f"💵 {it['name']}",
+                            key=f"pick_div_{sel_div_cat}_{it['ticker']}",
+                            width="stretch",
+                            on_click=_on_pick_suggestion,
+                            args=(it["ticker"], it["name"]),
+                        )
+            else:
+                qcols = st.columns(4)
+                for idx_d, it in enumerate(cat_items):
+                    with qcols[idx_d % 4]:
+                        st.button(
+                            f"💵 {it['name']}",
+                            key=f"pick_div_{sel_div_cat}_{it['ticker']}",
+                            width="stretch",
+                            on_click=_on_pick_suggestion,
+                            args=(it["ticker"], it["name"]),
+                        )
+
+        # ═════════════════════════════════════════════════════════════════════
+        # [탭 8] 국내 · 미국 배당주 TOP 100 전용 보드 (탭 진입 즉시 자동 로딩)
+        # ═════════════════════════════════════════════════════════════════════
+        with tab_div_top100:
+            if _tabs_lazy_ok:
+                if getattr(tab_div_top100, "open", False):
+                    render_top100_dividend_board(auto_load=True)
+                else:
+                    st.caption("이 탭을 클릭하면 국내·미국 배당주 TOP 100 실시간 지표가 자동으로 표시됩니다.")
+            else:
+                render_top100_dividend_board(auto_load=False)
