@@ -3208,8 +3208,36 @@ def _render_top100_dividend_board_body(auto_load: bool = True):
             "배당성향", "연속배당", "배당+성장(차우더)", "배당유형", "PER", "현재가",
         ]
         show_cols = [c for c in show_cols if c in view_df.columns]
-        st.caption(f"표시 중: **`{len(view_df)}종목`** / 전체 100종목 · 컬럼 헤더를 클릭해 바로 정렬할 수 있습니다.")
-        st.dataframe(view_df[show_cols], width="stretch", hide_index=True, height=620)
+        st.caption(
+            f"표시 중: **`{len(view_df)}종목`** / 전체 100종목 · "
+            "**원하는 종목의 행(왼쪽 체크칸)을 클릭하면 바로 정밀 분석으로 이동합니다.** (컬럼 헤더 클릭 시 정렬)"
+        )
+        nonce_key = f"top100_df_nonce_{mkt_code}"
+        df_nonce = int(st.session_state.get(nonce_key, 0))
+        df_ev = None
+        try:
+            df_ev = st.dataframe(
+                view_df[show_cols],
+                width="stretch",
+                hide_index=True,
+                height=620,
+                key=f"top100_df_{mkt_code}_{df_nonce}",
+                on_select="rerun",
+                selection_mode="single-row",
+            )
+        except TypeError:
+            st.dataframe(view_df[show_cols], width="stretch", hide_index=True, height=620)
+
+        sel_rows = getattr(getattr(df_ev, "selection", None), "rows", None) or []
+        if sel_rows:
+            sel_idx = int(sel_rows[0])
+            if 0 <= sel_idx < len(view_df):
+                picked_row = view_df.iloc[sel_idx]
+                _on_pick_suggestion(str(picked_row["티커"]), str(picked_row["종목"]))
+                if "main_analysis_tabs" in st.session_state:
+                    st.session_state["main_analysis_tabs"] = "💵 배당 · 배당성장"
+                st.session_state[nonce_key] = df_nonce + 1
+                _rerun_full_app()
 
         st.caption(
             "💡 **쉬운 지표 가이드:** **`현금안전도`**는 단순 금액이 아니라 *현금 ÷ 총차입금*으로 안전 여부를 바로 판정합니다 "
@@ -3228,7 +3256,33 @@ def _render_top100_dividend_board_body(auto_load: bool = True):
             }
             for i, it in enumerate(base_items)
         ])
-        st.dataframe(preview_df, width="stretch", hide_index=True, height=520)
+        st.caption("**원하는 종목의 행(왼쪽 체크칸)을 클릭하면 바로 정밀 분석으로 이동합니다.**")
+        prev_nonce_key = f"top100_prev_nonce_{mkt_code}"
+        prev_nonce = int(st.session_state.get(prev_nonce_key, 0))
+        prev_ev = None
+        try:
+            prev_ev = st.dataframe(
+                preview_df,
+                width="stretch",
+                hide_index=True,
+                height=520,
+                key=f"top100_prev_{mkt_code}_{prev_nonce}",
+                on_select="rerun",
+                selection_mode="single-row",
+            )
+        except TypeError:
+            st.dataframe(preview_df, width="stretch", hide_index=True, height=520)
+
+        prev_sel = getattr(getattr(prev_ev, "selection", None), "rows", None) or []
+        if prev_sel:
+            p_idx = int(prev_sel[0])
+            if 0 <= p_idx < len(preview_df):
+                p_row = preview_df.iloc[p_idx]
+                _on_pick_suggestion(str(p_row["티커"]), str(p_row["종목"]))
+                if "main_analysis_tabs" in st.session_state:
+                    st.session_state["main_analysis_tabs"] = "💵 배당 · 배당성장"
+                st.session_state[prev_nonce_key] = prev_nonce + 1
+                _rerun_full_app()
 
     # 선택한 TOP 100 종목을 상단 정밀 분석기로 바로 이동
     st.markdown("##### 🔍 목록에서 종목을 골라 상단 24인 대가 · 백테스트 · 배당 정밀 분석으로 바로 이동")
