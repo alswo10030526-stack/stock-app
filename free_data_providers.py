@@ -291,7 +291,7 @@ def fetch_naver_world_fallback(ticker: str) -> dict:
 # ─────────────────────────────────────────────────────────────────────────────
 # 2. 네이버 국내주식 확장 폴백 (기업 개요·재무제표·시총·밸류·1년차트)
 # ─────────────────────────────────────────────────────────────────────────────
-def fetch_naver_kr_full_fallback(code6: str) -> dict:
+def fetch_naver_kr_full_fallback(code6: str, include_chart: bool = True) -> dict:
     """국내 종목 Yahoo 차단 시 네이버 금융만으로 기업개요·시세·재무제표·1년차트 완전 복원"""
     out = {
         "ok": False,
@@ -375,24 +375,52 @@ def fetch_naver_kr_full_fallback(code6: str) -> dict:
 
             fin_cols: dict[str, dict[str, float]] = {}
             bs_cols: dict[str, dict[str, float]] = {}
+            annual_dps: dict[int, float] = {}
+            consensus_dps: dict[int, float] = {}
+            latest_opm_pct: float | None = None
+            latest_roe_pct: float | None = None
+            latest_payout_ratio: float | None = None
+
             for t in titles:
-                if str(t.get("isConsensus") or "N").upper() == "Y":
-                    continue  # 실적 연도만 재무제표 시계열에 반영
+                is_cons = str(t.get("isConsensus") or "N").upper() == "Y"
                 key = t.get("key")
                 label = str(t.get("title") or key).replace(".", "-")
-                dt_iso = f"{label[:7]}-28" if len(label) >= 7 else f"{label[:4]}-12-31"
+                yr_m = re.match(r"(\d{4})", label)
+                yr_int = int(yr_m.group(1)) if yr_m else None
 
                 def _get_val(row_name: str, scale: float = 1.0) -> float | None:
                     cell = (row_map.get(row_name) or {}).get(key) or {}
                     v = _parse_num(cell.get("value"))
                     return v * scale if v is not None else None
 
+                dps_v = _get_val("주당배당금", 1.0)
+                if yr_int is not None and dps_v is not None and dps_v >= 0:
+                    if is_cons:
+                        consensus_dps[yr_int] = dps_v
+                    else:
+                        annual_dps[yr_int] = dps_v
+
+                if is_cons:
+                    continue  # 실적 연도만 재무제표 시계열에 반영
+                dt_iso = f"{label[:7]}-28" if len(label) >= 7 else f"{label[:4]}-12-31"
+
                 rev = _get_val("매출액", 1e8)
                 op = _get_val("영업이익", 1e8)
                 ni = _get_val("당기순이익", 1e8)
+                opm_pct = _get_val("영업이익률", 1.0)
                 roe_pct = _get_val("ROE", 1.0)
+                eps_v = _get_val("EPS", 1.0)
                 debt_ratio_pct = _get_val("부채비율", 1.0)
                 quick_ratio_pct = _get_val("당좌비율", 1.0)
+
+                if opm_pct is not None:
+                    latest_opm_pct = opm_pct
+                if roe_pct is not None:
+                    latest_roe_pct = roe_pct
+                if dps_v is not None and dps_v > 0 and eps_v is not None and eps_v > 0:
+                    pr_calc = dps_v / eps_v
+                    if 0.0 < pr_calc <= 5.0:
+                        latest_payout_ratio = pr_calc
 
                 f_rec: dict[str, float] = {}
                 if rev is not None: f_rec["Total Revenue"] = rev
@@ -427,37 +455,48 @@ def fetch_naver_kr_full_fallback(code6: str) -> dict:
                     rv = fin_cols[latest_dt]["Total Revenue"]
                     if rv > 0:
                         info["operatingMargins"] = fin_cols[latest_dt]["Operating Income"] / rv
+            if info.get("operatingMargins") is None and latest_opm_pct is not None:
+                info["operatingMargins"] = latest_opm_pct / 100.0
+            if latest_roe_pct is not None:
+                info["returnOnEquity"] = latest_roe_pct / 100.0
+            if latest_payout_ratio is not None:
+                info["payoutRatio"] = latest_payout_ratio
+            if annual_dps:
+                info["naverAnnualDps"] = dict(sorted(annual_dps.items()))
+            if consensus_dps:
+                info["naverConsensusDps"] = dict(sorted(consensus_dps.items()))
             if bs_cols:
                 out["balance_sheet"] = pd.DataFrame(bs_cols)
     except Exception:
         pass
 
-    # 4) 1년 일봉 차트
-    try:
-        end_dt = datetime.now()
-        start_dt = end_dt - timedelta(days=370)
-        ch_url = (
-            f"https://api.stock.naver.com/chart/domestic/item/{code6}/day"
-            f"?startDateTime={start_dt.strftime('%Y%m%d')}0000&endDateTime={end_dt.strftime('%Y%m%d')}0000"
-        )
-        ch = _get_json(ch_url, NAVER_HEADERS, timeout=5.0)
-        if isinstance(ch, list) and ch:
-            rows = []
-            for bar in ch:
-                d_str = str(bar.get("localDate") or "")
-                if len(d_str) == 8:
-                    rows.append({
-                        "Date": pd.to_datetime(d_str, format="%Y%m%d"),
-                        "Open": _parse_num(bar.get("openPrice")),
-                        "High": _parse_num(bar.get("highPrice")),
-                        "Low": _parse_num(bar.get("lowPrice")),
-                        "Close": _parse_num(bar.get("closePrice")),
-                        "Volume": _parse_num(bar.get("accumulatedTradingVolume")),
-                    })
-            if rows:
-                out["hist_1y"] = pd.DataFrame(rows).dropna(subset=["Close"]).set_index("Date").sort_index()
-    except Exception:
-        pass
+    # 4) 1년 일봉 차트 (배당 보드 일괄 조회 시 생략해 속도 향상)
+    if include_chart:
+        try:
+            end_dt = datetime.now()
+            start_dt = end_dt - timedelta(days=370)
+            ch_url = (
+                f"https://api.stock.naver.com/chart/domestic/item/{code6}/day"
+                f"?startDateTime={start_dt.strftime('%Y%m%d')}0000&endDateTime={end_dt.strftime('%Y%m%d')}0000"
+            )
+            ch = _get_json(ch_url, NAVER_HEADERS, timeout=5.0)
+            if isinstance(ch, list) and ch:
+                rows = []
+                for bar in ch:
+                    d_str = str(bar.get("localDate") or "")
+                    if len(d_str) == 8:
+                        rows.append({
+                            "Date": pd.to_datetime(d_str, format="%Y%m%d"),
+                            "Open": _parse_num(bar.get("openPrice")),
+                            "High": _parse_num(bar.get("highPrice")),
+                            "Low": _parse_num(bar.get("lowPrice")),
+                            "Close": _parse_num(bar.get("closePrice")),
+                            "Volume": _parse_num(bar.get("accumulatedTradingVolume")),
+                        })
+                if rows:
+                    out["hist_1y"] = pd.DataFrame(rows).dropna(subset=["Close"]).set_index("Date").sort_index()
+        except Exception:
+            pass
 
     out["info"] = info
     return out

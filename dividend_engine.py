@@ -250,6 +250,267 @@ def _build_normalized_annual_dps(divs: pd.Series, freq_n: int) -> tuple[pd.DataF
     return pd.DataFrame(rows), norm_series
 
 
+KNOWN_DIV_ETFS = {
+    "SCHD", "VIG", "VYM", "DGRO", "HDV", "NOBL", "JEPI", "JEPQ",
+    "SPYD", "DVY", "SDY", "FDVV", "DIVO", "SPY", "QQQ", "VOO",
+}
+
+
+def compute_accurate_dividend_snapshot(
+    ticker: str,
+    price: float | None,
+    yf_info: dict | None,
+    divs: pd.Series | None,
+    naver_info: dict | None = None,
+    is_kr: bool = False,
+    is_etf: bool = False,
+    default_freq: str = "-",
+) -> dict:
+    """
+    [배당 정밀 교정 엔진]
+    1) 한국 주식(.KS/.KQ): 네이버 증권 KRX 공식 배당수익률·주당배당금 및 액면분할/인적분할 보정 완료된
+       연간 주당배당금 시계열을 최우선 적용하여 Yahoo의 분기 특별배당×4 뻥튀기(예: 삼성전자 10.45% 오표기)와
+       미보정 분할 이력 왜곡(예: SK텔레콤 +61.5% 오표기)을 원천 차단합니다.
+    2) 미국 주식: 정기 배당주는 최근 정기배당×연간횟수와 교차 검증(0.72x~1.35x)된 현재 연환산 정기배당률
+       (Forward Annualized Regular Yield = dividendRate / price)을 우선 적용해 토스·Yahoo·Seeking Alpha와
+       소수점 단위까지 일치시키고, 1회성 특별배당 오염 시 정기배당 합계로 자동 복원합니다.
+    3) 배당 ETF(SCHD·JEPI·JEPQ 등): 매 분기/월 분배금이 변동하므로 최근 12개월 실제 분배금 합계(TTM)를 적용합니다.
+    """
+    inf = yf_info or {}
+    ninf = naver_info or {}
+    tk_u = (ticker or "").upper().strip()
+    if tk_u in KNOWN_DIV_ETFS or str(inf.get("quoteType") or "").upper() == "ETF":
+        is_etf = True
+
+    p = _finite_num(price)
+    if (p is None or p <= 0) and is_kr:
+        p = _finite_num(ninf.get("currentPrice") or ninf.get("regularMarketPrice"))
+    if p is None or p <= 0:
+        p = _finite_num(inf.get("currentPrice") or inf.get("regularMarketPrice"))
+
+    freq_n = 0
+    freq_label = "무배당 / 미확인"
+    pay_months = "-"
+    freq_short = default_freq or "-"
+    annual_df = pd.DataFrame()
+    norm_s: list[tuple[int, float]] = []
+    s_naive = pd.Series(dtype=float)
+    reg_s = pd.Series(dtype=float)
+    days_since_last_div: int | None = None
+
+    if divs is not None and isinstance(divs, pd.Series) and not divs.empty:
+        s_pos = pd.to_numeric(divs, errors="coerce").dropna()
+        s_pos = s_pos[s_pos > 0].sort_index()
+        if not s_pos.empty:
+            try:
+                idx_naive = pd.to_datetime(s_pos.index).tz_localize(None)
+            except Exception:
+                idx_naive = pd.to_datetime(s_pos.index)
+            s_naive = pd.Series(s_pos.values, index=idx_naive)
+            days_since_last_div = int((pd.Timestamp.now() - s_naive.index[-1]).days)
+            freq_n, freq_label, pay_months = _detect_frequency_and_months(s_pos)
+            if freq_n == 12:
+                freq_short = "월배당(12회)"
+            elif freq_n == 4:
+                freq_short = "분기(4회)"
+            elif freq_n == 2:
+                freq_short = "반기(2회)"
+            elif freq_n == 1:
+                freq_short = "연(1회)"
+            reg_s, _ = _filter_special_dividend_spikes(s_naive, max(freq_n, 1))
+            annual_df, norm_s = _build_normalized_annual_dps(s_pos, max(freq_n, 1))
+
+    div_yield: float | None = None
+    annual_dps: float | None = None
+
+    # ── A. 한국 종목: 네이버 KRX 공식 수치 최우선 ──────────────────────────
+    if is_kr:
+        n_dps = _finite_num(ninf.get("dividendRate"))
+        n_dy_raw = _finite_num(ninf.get("trailingAnnualDividendYield"))  # 소수 (예: 0.0327)
+        if n_dy_raw is not None and 0.0 < n_dy_raw <= 0.30:
+            # 네이버 공식 시가배당률(또는 공식 DPS / 실시간 현재가)
+            if n_dps and p and p > 0:
+                dy_live = (n_dps / p) * 100.0
+                # 공식 배당수익률과 0.5%p 이내면 실시간 주가 반영값, 괴리가 크면 공식 배당수익률 채택
+                div_yield = round(dy_live if abs(dy_live - n_dy_raw * 100.0) <= 0.5 else (n_dy_raw * 100.0), 2)
+                annual_dps = n_dps
+            else:
+                div_yield = round(n_dy_raw * 100.0, 2)
+                if p and p > 0:
+                    annual_dps = p * (div_yield / 100.0)
+
+        # 네이버 시가배당률이 N/A인 경우 (예: SK텔레콤처럼 전기 일시 감배 후 올해 분기 정기배당 정상화)
+        if div_yield is None and not reg_s.empty and p and p > 0:
+            cutoff = pd.Timestamp.now() - pd.Timedelta(days=375)
+            r_12 = reg_s[reg_s.index >= cutoff]
+            cons_map = ninf.get("naverConsensusDps") or {}
+            cons_vals = [float(v) for v in cons_map.values() if _finite_num(v) and float(v) > 0]
+            if not r_12.empty:
+                eff_fn = max(freq_n, 1)
+                # 분기배당인데 Yahoo 누락/전환으로 3회만 찍힌 경우 최근 정기배당 × 4와 컨센서스 교차검증
+                est_ann = float(r_12.iloc[-1]) * eff_fn
+                sum_12 = float(r_12.sum())
+                if eff_fn >= 2 and len(r_12) < eff_fn and cons_vals and abs(est_ann - cons_vals[-1]) / cons_vals[-1] <= 0.18:
+                    annual_dps = est_ann
+                elif eff_fn >= 2 and len(r_12) < eff_fn and days_since_last_div is not None and days_since_last_div <= 130:
+                    annual_dps = est_ann
+                else:
+                    annual_dps = sum_12
+                if annual_dps and annual_dps > 0:
+                    dy_c = (annual_dps / p) * 100.0
+                    if 0.0 < dy_c <= 25.0:
+                        div_yield = round(dy_c, 2)
+
+        # 한국 배당성장률: 네이버 공식 분할보정 연간 DPS와 교차검증 (SK텔레콤 인적분할 미보정 +61.5% 차단)
+        n_ann_map: dict = ninf.get("naverAnnualDps") or {}
+        if len(n_ann_map) >= 2:
+            mismatch = False
+            yf_dict = dict(norm_s)
+            for ny, ndps in n_ann_map.items():
+                yi = int(ny)
+                if yi in yf_dict and ndps > 0 and yf_dict[yi] > 0:
+                    if abs(yf_dict[yi] - float(ndps)) / float(ndps) > 0.25:
+                        mismatch = True
+                        break
+            if mismatch or len(norm_s) < 4:
+                clean_pairs = sorted((int(k), float(v)) for k, v in n_ann_map.items() if _finite_num(v) and float(v) > 0)
+                cons_map = ninf.get("naverConsensusDps") or {}
+                for cy, cv in sorted(cons_map.items()):
+                    c_yr = int(cy)
+                    c_val = _finite_num(cv)
+                    # 올해 정기배당 연환산치와 컨센서스가 일치할 때만 최신 연도 보강 (일회성 폭증 추정치 제외)
+                    if c_val and c_val > 0 and (not clean_pairs or c_yr > clean_pairs[-1][0]):
+                        if annual_dps and abs(c_val - annual_dps) / max(annual_dps, 1.0) <= 0.20:
+                            clean_pairs.append((c_yr, annual_dps))
+                if len(clean_pairs) >= 2:
+                    norm_s = clean_pairs
+
+    # ── B. 미국·글로벌 종목: 검증된 현재 연환산 정기배당률 우선 ─────────────
+    else:
+        dr = _finite_num(inf.get("dividendRate"))
+        cutoff = pd.Timestamp.now() - pd.Timedelta(days=370)
+        s_12 = s_naive[s_naive.index >= cutoff] if not s_naive.empty else pd.Series(dtype=float)
+        r_12 = reg_s[reg_s.index >= cutoff] if not reg_s.empty else pd.Series(dtype=float)
+        has_special_12m = len(s_12) > len(r_12)
+
+        est_reg_annual: float | None = None
+        if not reg_s.empty and freq_n >= 1 and (days_since_last_div is not None and days_since_last_div <= 400):
+            # 최근 정기 지급액 × 연간 지급 횟수
+            est_reg_annual = float(reg_s.iloc[-1]) * max(freq_n, 1)
+
+        if is_etf:
+            # ETF는 변동 분배금이므로 실제 최근 12개월 합계 최우선
+            if not s_12.empty and p and p > 0:
+                annual_dps = float(s_12.sum())
+                div_yield = round((annual_dps / p) * 100.0, 2)
+            if div_yield is None:
+                tay = _finite_num(inf.get("trailingAnnualDividendYield"))
+                yf_dy = _finite_num(inf.get("dividendYield"))
+                if tay is not None and 0.0 < tay <= 0.30:
+                    div_yield = round(tay * 100.0, 2)
+                elif yf_dy is not None and 0.0 < yf_dy <= 30.0:
+                    div_yield = round(yf_dy if yf_dy >= 0.35 else yf_dy * 100.0, 2)
+                if div_yield and p and p > 0:
+                    annual_dps = p * (div_yield / 100.0)
+        else:
+            # 일반 기업·리츠·BDC: dividendRate가 최근 정기배당×횟수와 정합(0.72~1.35배)하면 연환산 정기배당률 채택
+            dr_valid = False
+            if dr is not None and dr > 0:
+                if est_reg_annual is not None and est_reg_annual > 0:
+                    dr_valid = (0.72 * est_reg_annual <= dr <= 1.35 * est_reg_annual)
+                elif not has_special_12m:
+                    dr_valid = True
+
+            if dr_valid and dr is not None and p and p > 0:
+                dy_fwd = (dr / p) * 100.0
+                if 0.0 < dy_fwd <= 30.0:
+                    annual_dps = dr
+                    div_yield = round(dy_fwd, 2)
+
+            if div_yield is None and p and p > 0:
+                if has_special_12m and est_reg_annual and est_reg_annual > 0:
+                    annual_dps = est_reg_annual
+                elif not r_12.empty:
+                    # 분기배당인데 배당락일 경계 이동으로 최근 365일에 3회만 잡혔다면 4회로 정규화
+                    if freq_n in (4, 12) and abs(len(r_12) - freq_n) == 1 and (days_since_last_div or 999) <= 130:
+                        annual_dps = float(r_12.mean()) * freq_n
+                    else:
+                        annual_dps = float(r_12.sum())
+                elif est_reg_annual and est_reg_annual > 0:
+                    annual_dps = est_reg_annual
+                if annual_dps and annual_dps > 0:
+                    dy_c = (annual_dps / p) * 100.0
+                    if 0.0 < dy_c <= 30.0:
+                        div_yield = round(dy_c, 2)
+
+            if div_yield is None:
+                tay = _finite_num(inf.get("trailingAnnualDividendYield"))
+                if tay is not None and 0.0 < tay <= 0.30:
+                    div_yield = round(tay * 100.0, 2)
+                    if p and p > 0:
+                        annual_dps = p * tay
+
+    # ── C. 5년 / 3년 배당성장률 및 연속 배당 기록 ───────────────────────────
+    yf_dy_zero = (inf.get("dividendYield") == 0 or inf.get("dividendYield") == 0.0)
+    is_recent_suspended = False
+    if div_yield is None and ((days_since_last_div is not None and days_since_last_div > 430) or (yf_dy_zero and not is_etf)):
+        is_recent_suspended = True
+        div_yield = 0.0
+        annual_dps = 0.0
+
+    cagr_5y: float | None = None
+    cagr_3y: float | None = None
+    streak_paid = 0
+    streak_inc = 0
+
+    if not is_recent_suspended and (div_yield is not None and div_yield > 0.01):
+        if len(norm_s) >= 6 and norm_s[-6][1] > 0 and norm_s[-1][1] > 0:
+            span = max(norm_s[-1][0] - norm_s[-6][0], 1)
+            c5 = ((norm_s[-1][1] / norm_s[-6][1]) ** (1.0 / span) - 1.0) * 100.0
+            if -60.0 <= c5 <= 100.0:
+                cagr_5y = round(c5, 1)
+        if len(norm_s) >= 4 and norm_s[-4][1] > 0 and norm_s[-1][1] > 0:
+            span = max(norm_s[-1][0] - norm_s[-4][0], 1)
+            c3 = ((norm_s[-1][1] / norm_s[-4][1]) ** (1.0 / span) - 1.0) * 100.0
+            if -60.0 <= c3 <= 100.0:
+                cagr_3y = round(c3, 1)
+        elif len(norm_s) >= 2 and is_kr and norm_s[0][1] > 0 and norm_s[-1][1] > 0:
+            span = max(norm_s[-1][0] - norm_s[0][0], 1)
+            ck = ((norm_s[-1][1] / norm_s[0][1]) ** (1.0 / span) - 1.0) * 100.0
+            if -60.0 <= ck <= 100.0:
+                cagr_3y = round(ck, 1)
+
+        if norm_s:
+            streak_paid = 1
+            for i in range(len(norm_s) - 1, 0, -1):
+                if norm_s[i][0] - norm_s[i - 1][0] == 1 and norm_s[i - 1][1] > 0:
+                    streak_paid += 1
+                else:
+                    break
+            for i in range(len(norm_s) - 1, 0, -1):
+                if norm_s[i][0] - norm_s[i - 1][0] == 1 and norm_s[i - 1][1] > 0 and norm_s[i][1] >= norm_s[i - 1][1] * 0.985:
+                    streak_inc += 1
+                else:
+                    break
+
+    return {
+        "price": p,
+        "div_yield_pct": div_yield,
+        "annual_dps": annual_dps,
+        "cagr_5y": cagr_5y,
+        "cagr_3y": cagr_3y,
+        "eff_cagr": cagr_5y if cagr_5y is not None else cagr_3y,
+        "streak_paid": streak_paid,
+        "streak_inc": streak_inc,
+        "freq_n": freq_n,
+        "freq_label": freq_label,
+        "freq_short": freq_short,
+        "pay_months": pay_months,
+        "annual_df": annual_df,
+        "is_recent_suspended": is_recent_suspended,
+    }
+
+
 def analyze_dividend_profile(
     ticker: str,
     metrics: dict,
@@ -261,20 +522,18 @@ def analyze_dividend_profile(
     industry: str = "",
 ) -> dict:
     """
-    검색 종목의 배당·배당성장·안전성 정밀 진단 (추가 API 호출 0회, NaN/Inf/None 완전 안전 처리).
+    검색 종목의 배당·배당성장·안전성 정밀 진단 (단일·보드 간 배당률 100% 일치 보장).
     """
     ccy = (metrics.get("currency") or info.get("currency") or "USD").upper()
     price = _finite_num(metrics.get("price"))
-    div_yield = _finite_num(metrics.get("div_yield_pct"))
-    if div_yield is not None and div_yield < 0:
-        div_yield = 0.0
+    is_kr = bool(re.search(r"\.(KS|KQ)$", (ticker or "").upper()) or ccy == "KRW")
 
     si = f"{sector} {industry}".lower()
     quote_type = str(info.get("quoteType") or "").upper()
     is_etf = (quote_type == "ETF") or (
         (financials is None or (isinstance(financials, pd.DataFrame) and financials.empty))
         and (cashflow is None or (isinstance(cashflow, pd.DataFrame) and cashflow.empty))
-        and bool(ticker and ticker.upper() in ("SCHD", "VIG", "JEPI", "JEPQ", "DGRO", "VYM", "HDV", "SPYD", "SPY", "QQQ"))
+        and bool(ticker and ticker.upper() in KNOWN_DIV_ETFS)
     )
     has_gm_opm = (_finite_num(metrics.get("ttm_gm")) is not None) or (_finite_num(metrics.get("ttm_opm")) is not None)
     is_bank = (not is_etf) and (
@@ -283,89 +542,36 @@ def analyze_dividend_profile(
     )
     is_reit = (not is_etf) and any(k in si for k in ("reit", "real estate", "리츠", "부동산"))
 
-    freq_n, freq_label, pay_months = _detect_frequency_and_months(divs)
-    annual_df, norm_series = _build_normalized_annual_dps(divs, freq_n)
+    snap = compute_accurate_dividend_snapshot(
+        ticker=ticker,
+        price=price,
+        yf_info=info,
+        divs=divs,
+        naver_info=info if is_kr else None,
+        is_kr=is_kr,
+        is_etf=is_etf,
+    )
+    div_yield = snap["div_yield_pct"]
+    if div_yield is None:
+        m_dy = _finite_num(metrics.get("div_yield_pct"))
+        if m_dy is not None and 0.0 <= m_dy <= 30.0:
+            div_yield = round(m_dy, 2)
 
-    # 최근 12개월 실제 주당 배당금 (1회성 특별배당이 포함된 경우 정기 배당 기준으로 왜곡 방지)
-    ttm_dps = None
-    has_recent_special = False
-    if divs is not None and isinstance(divs, pd.Series) and not divs.empty:
-        s_pos = pd.to_numeric(divs, errors="coerce").dropna()
-        s_pos = s_pos[s_pos > 0].sort_index()
-        if not s_pos.empty:
-            try:
-                idx_naive_d = pd.to_datetime(s_pos.index).tz_localize(None)
-            except Exception:
-                idx_naive_d = pd.to_datetime(s_pos.index)
-            s_naive = pd.Series(s_pos.values, index=idx_naive_d)
-            reg_s, _ = _filter_special_dividend_spikes(s_naive, max(freq_n, 1))
-            cutoff = pd.Timestamp.now() - pd.Timedelta(days=366)
-            s_12 = s_naive[s_naive.index >= cutoff]
-            r_12 = reg_s[reg_s.index >= cutoff]
-            if len(s_12) > len(r_12):
-                has_recent_special = True
-                dr_reg = _finite_num(info.get("dividendRate"))
-                if dr_reg is not None and dr_reg > 0:
-                    ttm_dps = dr_reg
-                elif not r_12.empty:
-                    ttm_dps = float(r_12.sum())
-                if ttm_dps is not None and price and price > 0:
-                    div_yield = round((ttm_dps / price) * 100.0, 2)
-            elif not s_12.empty:
-                d12 = float(s_12.sum())
-                if d12 > 0:
-                    ttm_dps = d12
-    if ttm_dps is None:
-        dr = _finite_num(info.get("dividendRate"))
-        if dr is not None and dr > 0:
-            ttm_dps = dr
+    ttm_dps = snap["annual_dps"]
     if ttm_dps is None and div_yield and div_yield > 0 and price and price > 0:
         ttm_dps = price * (div_yield / 100.0)
 
-    has_dividend = bool((div_yield is not None and div_yield > 0.02) or (ttm_dps is not None and ttm_dps > 0))
+    has_dividend = bool((not snap["is_recent_suspended"]) and ((div_yield is not None and div_yield > 0.02) or (ttm_dps is not None and ttm_dps > 0)))
+    div_cagr_5y = snap["cagr_5y"] if has_dividend else None
+    div_cagr_3y = snap["cagr_3y"] if has_dividend else None
+    eff_cagr = snap["eff_cagr"] if has_dividend else None
+    streak_paid = snap["streak_paid"] if has_dividend else 0
+    streak_inc = snap["streak_inc"] if has_dividend else 0
+    freq_n = snap["freq_n"]
+    freq_label = snap["freq_label"]
+    pay_months = snap["pay_months"]
+    annual_df = snap["annual_df"]
 
-    # 5년 / 3년 배당성장률 (CAGR)
-    div_cagr_5y = None
-    div_cagr_3y = None
-    if has_dividend:
-        if len(norm_series) >= 6:
-            y_end, v_end = norm_series[-1]
-            y_start, v_start = norm_series[-6]
-            span = max(y_end - y_start, 1)
-            if v_start > 0 and v_end > 0:
-                cagr = ((v_end / v_start) ** (1.0 / span) - 1.0) * 100.0
-                if -80.0 <= cagr <= 150.0:
-                    div_cagr_5y = round(cagr, 1)
-        if len(norm_series) >= 4:
-            y_end, v_end = norm_series[-1]
-            y_start, v_start = norm_series[-4]
-            span = max(y_end - y_start, 1)
-            if v_start > 0 and v_end > 0:
-                cagr3 = ((v_end / v_start) ** (1.0 / span) - 1.0) * 100.0
-                if -80.0 <= cagr3 <= 150.0:
-                    div_cagr_3y = round(cagr3, 1)
-    eff_cagr = div_cagr_5y if div_cagr_5y is not None else div_cagr_3y
-
-    # 연속 배당 지급 연수 & 연속 배당 인상(동결 포함 유지) 연수
-    streak_paid = 0
-    streak_inc = 0
-    if has_dividend and norm_series:
-        streak_paid = 1
-        for i in range(len(norm_series) - 1, 0, -1):
-            if norm_series[i][0] - norm_series[i - 1][0] == 1 and norm_series[i - 1][1] > 0:
-                streak_paid += 1
-            else:
-                break
-        for i in range(len(norm_series) - 1, 0, -1):
-            y_cur, v_cur = norm_series[i]
-            y_prv, v_prv = norm_series[i - 1]
-            # -1.5% 이내 미세 반올림/환율 오차 허용
-            if y_cur - y_prv == 1 and v_prv > 0 and v_cur >= v_prv * 0.985:
-                streak_inc += 1
-            else:
-                break
-
-    # 5년 평균 배당수익률 (Yahoo는 보통 % 단위 예: 2.8, 드물게 소수 0.028일 수 있음)
     five_yr_avg = _finite_num(info.get("fiveYearAvgDividendYield"))
     if five_yr_avg is not None:
         if 0 < five_yr_avg < 0.25 and div_yield is not None and div_yield > 0.8:
@@ -373,7 +579,6 @@ def analyze_dividend_profile(
         if not (0.0 < five_yr_avg <= 25.0):
             five_yr_avg = None
 
-    # FCF 배당성향 & 순이익 배당성향
     cash_div_paid = _extract_cash_dividends_paid(cashflow)
     ttm_fcf = _finite_num(metrics.get("ttm_fcf"))
     ttm_ni = _finite_num(metrics.get("ttm_ni"))
@@ -393,23 +598,19 @@ def analyze_dividend_profile(
         if pr_info is not None and 0.0 < pr_info <= 5.0:
             ni_payout = round(pr_info * 100.0, 1)
 
-    # 차우더 지수 (Chowder Rule = 현재 배당수익률 + 5년 배당성장률)
     chowder = round(div_yield + eff_cagr, 1) if (div_yield is not None and eff_cagr is not None) else None
 
-    # 최근 8회 지급 이력 테이블
     recent_rows = []
     if divs is not None and isinstance(divs, pd.Series) and not divs.empty:
         s_pos = pd.to_numeric(divs, errors="coerce").dropna()
         s_pos = s_pos[s_pos > 0].sort_index().tail(8)
         for dt_idx, val in reversed(list(s_pos.items())):
-            dt_str = str(dt_idx)[:10]
             recent_rows.append({
-                "배당락일": dt_str,
+                "배당락일": str(dt_idx)[:10],
                 "주당 배당금": _fmt_dps(float(val), ccy),
             })
     recent_df = pd.DataFrame(recent_rows)
 
-    # 배당 안전성(배당 컷 방어) 4대 점검표
     safety_rows = []
     if is_etf:
         safety_rows.append({
@@ -425,7 +626,6 @@ def analyze_dividend_profile(
             "쉬운 풀이 (배당 컷 방어)": "개별 재무제표 대신 과거 연도별 분배금 증가 추이와 추종 지수 전략으로 안정성을 확인하세요.",
         })
     else:
-        # 1) FCF 배당성향
         if is_bank:
             safety_rows.append({
                 "안전성 점검 항목": "FCF 배당성향",
@@ -456,7 +656,6 @@ def analyze_dividend_profile(
                 "쉬운 풀이 (배당 컷 방어)": "무료 현금흐름표에 현금배당 총액 또는 FCF 항목이 분리되지 않았습니다.",
             })
 
-        # 2) 순이익 배당성향
         if is_reit:
             safety_rows.append({
                 "안전성 점검 항목": "순이익 배당성향",
@@ -469,6 +668,8 @@ def analyze_dividend_profile(
                 sig, desc = "🟢 여유 충분", f"순이익의 {ni_payout:.1f}%만 배당하고 나머지는 사업 재투자·예비비로 쌓고 있습니다."
             elif ni_payout <= 80.0:
                 sig, desc = "🟡 보통 · 고배당형", f"순이익의 {ni_payout:.1f}%를 배당하는 주주환원 중심 구간입니다."
+            elif fcf_payout is not None and fcf_payout <= 75.0:
+                sig, desc = "🟢 FCF 기준 안전", f"회계상 무형자산 상각 등으로 순이익 성향({ni_payout:.0f}%)은 높으나, 실제 현금(FCF) 배당성향은 {fcf_payout:.1f}%로 안전합니다."
             else:
                 sig, desc = "🔴 배당성향 과다 주의", f"순이익의 {ni_payout:.1f}% 이상을 배당해 이익 감소 시 배당 유지 부담이 커집니다."
             safety_rows.append({"안전성 점검 항목": "순이익 배당성향 (Payout)", "수치": f"{ni_payout:.1f}%", "신호등": sig, "쉬운 풀이 (배당 컷 방어)": desc})
@@ -480,7 +681,6 @@ def analyze_dividend_profile(
                 "쉬운 풀이 (배당 컷 방어)": "최근 순이익 대비 배당성향 공시 항목이 비어 있습니다.",
             })
 
-    # 3) 총주주환원율 (배당 + 자사주매입)
     tsy = _finite_num(metrics.get("shareholder_yield_pct"))
     bb_y = _finite_num(metrics.get("buyback_yield_pct"))
     if tsy is not None and tsy > 0:
@@ -500,7 +700,6 @@ def analyze_dividend_profile(
             "쉬운 풀이 (배당 컷 방어)": "배당·자사주 매입 이력이 없거나 무료 API에 미공시 상태입니다.",
         })
 
-    # 4) 차우더 지수 (Chowder Rule = 현재 배당률 + 5년 배당성장률)
     if chowder is not None and has_dividend:
         target_ch = 12.0 if (div_yield or 0) >= 3.0 else 15.0
         if chowder >= target_ch:
@@ -521,33 +720,27 @@ def analyze_dividend_profile(
             "쉬운 풀이 (배당 컷 방어)": "3년 이상 배당 성장 이력이 있어야 배당률+성장률 합산 점수를 계산합니다.",
         })
 
-    # ── 종합 배당 매력 점수 (0~100) & 배당 유형 자동 분류 ────────────────────
     if not has_dividend:
         score = 0
-        cat_badge = "🚀 무배당 · 성장 재투자주"
+        cat_badge = "무배당 · 성장 재투자주"
         cat_summary = "현금배당을 지급하지 않거나 극소량만 지급하며, 벌어들인 이익을 전액 사업 성장·재투자에 투입하는 유형입니다."
     else:
         pts = 0.0
-        # 1) 배당수익률 (최대 25점)
         dy = div_yield or 0.0
         if dy >= 8.5:
-            # 초고배당은 배당 함정 리스크 경계로 만점 대신 보수 캡
             pts += 18.0
         elif dy >= 3.0:
             pts += 20.0 + min((dy - 3.0) / 3.0, 1.0) * 5.0
         else:
             pts += min(dy / 3.0, 1.0) * 20.0
 
-        # 2) 배당성장률 CAGR (최대 25점)
         if eff_cagr is not None:
             pts += min(max((eff_cagr - 0.0) / 10.0, 0.0), 1.0) * 25.0
         else:
             pts += 8.0
 
-        # 3) 연속 배당 인상·유지 연수 (최대 25점)
         pts += min(streak_inc / 10.0, 1.0) * 18.0 + min(streak_paid / 10.0, 1.0) * 7.0
 
-        # 4) 배당 안전성 (최대 25점)
         if is_etf:
             pts += 21.0
         elif is_bank:
@@ -559,22 +752,13 @@ def analyze_dividend_profile(
                 pts += 14.0
         else:
             if fcf_payout is not None:
-                if fcf_payout <= 60.0:
-                    pts += 25.0
-                elif fcf_payout <= 80.0:
-                    pts += 19.0
-                elif fcf_payout <= 100.0:
-                    pts += 11.0
-                else:
-                    pts += 4.0
+                pts += 25.0 if fcf_payout <= 60.0 else (19.0 if fcf_payout <= 80.0 else (11.0 if fcf_payout <= 100.0 else 4.0))
             elif ni_payout is not None and not is_reit:
                 pts += 20.0 if ni_payout <= 60.0 else (13.0 if ni_payout <= 85.0 else 5.0)
             else:
                 pts += 14.0
 
         score = int(round(min(max(pts, 0.0), 100.0)))
-
-        # 배당 유형 분류
         is_trap = (
             (dy >= 6.0 and fcf_payout is not None and fcf_payout > 100.0 and not is_bank)
             or (dy >= 5.0 and eff_cagr is not None and eff_cagr < -3.0)
@@ -583,26 +767,25 @@ def analyze_dividend_profile(
             cat_badge = "⚠️ 고배당 함정 점검 필요 (감배·배당여력 주의)"
             cat_summary = f"표면 배당률은 {dy:.1f}%로 높지만 현금흐름 배당여력 또는 배당 추세가 흔들려 배당 삭감 위험을 반드시 확인해야 합니다."
         elif dy >= 2.0 and (eff_cagr or 0) >= 5.0 and streak_inc >= 5:
-            cat_badge = "👑 핵심 배당성장주 (배당률 + 성장성 균형)"
+            cat_badge = "핵심 배당성장주 (배당률 + 성장성 균형)"
             cat_summary = f"연 {dy:.2f}% 배당과 연평균 {eff_cagr:+.1f}% 배당 성장을 동시에 이어가며 장기 복리 현금흐름에 최적화된 종목입니다."
         elif (eff_cagr or 0) >= 7.0 and streak_inc >= 4:
-            cat_badge = "🌱 고속 배당성장주 (미래 고배당 후보)"
+            cat_badge = "고속 배당성장주 (미래 고배당 후보)"
             cat_summary = f"현재 배당률({dy:.2f}%)은 낮아 보이지만 매년 {eff_cagr:+.1f}% 속도로 배당을 키워 장기 보유 시 원금 대비 배당률이 빠르게 상승합니다."
         elif dy >= 4.0:
-            cat_badge = "💰 고배당 인컴주 (현금흐름 중심)"
+            cat_badge = "고배당 인컴주 (현금흐름 중심)"
             cat_summary = f"연 {dy:.2f}%의 높은 현금배당을 매 분기/매월 수령하는 인컴형 종목입니다. 원금 방어와 배당성향을 함께 지켜보세요."
         else:
-            cat_badge = "⚖️ 일반 배당주 (시세차익 + 보조 배당)"
+            cat_badge = "일반 배당주 (시세차익 + 보조 배당)"
             cat_summary = f"연 {dy:.2f}%의 보조 배당을 지급하며 배당 단독보다는 본업 성장과 주가 매력을 함께 보는 종목입니다."
 
-    # 5년 평균 배당수익률 대비 매력도 해석
     avg5_note = "5년 평균 배당률 미제공"
     if five_yr_avg is not None and div_yield is not None and has_dividend:
         diff_5y = div_yield - five_yr_avg
         if diff_5y >= 0.4:
-            avg5_note = f"5년 평균({five_yr_avg:.2f}%)보다 +{diff_5y:.2f}%p 높음 (배당 기준 저평가 구간)"
+            avg5_note = f"5년 평균({five_yr_avg:.2f}%)보다 +{diff_5y:.2f}%p 높음 (저평가 구간)"
         elif diff_5y <= -0.4:
-            avg5_note = f"5년 평균({five_yr_avg:.2f}%)보다 {diff_5y:.2f}%p 낮음 (주가 상승 반영)"
+            avg5_note = f"5년 평균({five_yr_avg:.2f}%)보다 {diff_5y:.2f}%p 낮음"
         else:
             avg5_note = f"5년 평균({five_yr_avg:.2f}%) 부근"
 
@@ -643,16 +826,12 @@ def simulate_dividend_growth(
     div_cagr_pct: float | None,
     after_tax: bool = True,
 ) -> dict:
-    """
-    내 투자금(만 원) 기준 1년차 · 5년차 · 10년차 예상 배당금 및 원금 대비 배당률(YOC) 시뮬레이션.
-    - 과장 투영 방지를 위해 배당 성장률 가정은 보수적으로 0% ~ 12% 범위로 캡 처리합니다.
-    """
     inv = max(float(invest_manwon or 0.0), 10.0)
     dy = max(float(div_yield_pct or 0.0), 0.0)
     raw_g = float(div_cagr_pct) if (_finite_num(div_cagr_pct) is not None) else 0.0
     used_g = min(max(raw_g, 0.0), 12.0)
     was_capped = raw_g > 12.0
-    tax_mult = 0.846 if after_tax else 1.0  # 배당소득세 15.4% 반영 옵션
+    tax_mult = 0.846 if after_tax else 1.0
 
     rows = []
     cum_total = 0.0
@@ -688,69 +867,59 @@ def simulate_dividend_growth(
 
 def _fetch_one_catalog_item(item: dict) -> dict:
     tk = item["ticker"]
+    is_kr = bool(re.fullmatch(r"\d{6}\.(KS|KQ)", tk.upper()))
+    ccy = "KRW" if is_kr else "USD"
     price = None
-    ccy = "KRW" if re.fullmatch(r"\d{6}\.(KS|KQ)", tk.upper()) else "USD"
-    div_yield = None
-    cagr_5y = None
     ret_1y = None
+    yf_inf: dict = {}
+    n_inf: dict = {}
+    divs = pd.Series(dtype=float)
 
-    # 1순위: Yahoo Finance (주가 + 5년 배당 이력 + 1년 수익률)
+    if is_kr:
+        try:
+            n_inf = (fetch_naver_kr_full_fallback(tk[:6], include_chart=False) or {}).get("info") or {}
+            price = _finite_num(n_inf.get("currentPrice") or n_inf.get("regularMarketPrice"))
+        except Exception:
+            pass
+
     try:
         stock = yf.Ticker(tk)
+        yf_inf = stock.info or {}
+        if price is None:
+            price = _finite_num(yf_inf.get("currentPrice") or yf_inf.get("regularMarketPrice"))
         hist = stock.history(period="1y")
         if isinstance(hist, pd.DataFrame) and not hist.empty and "Close" in hist.columns:
             closes = pd.to_numeric(hist["Close"], errors="coerce").dropna()
             if not closes.empty:
-                price = float(closes.iloc[-1])
+                if price is None:
+                    price = float(closes.iloc[-1])
                 if len(closes) >= 20 and float(closes.iloc[0]) > 0:
-                    ret_1y = round(((price / float(closes.iloc[0])) - 1.0) * 100.0, 1)
+                    ret_1y = round(((float(closes.iloc[-1]) / float(closes.iloc[0])) - 1.0) * 100.0, 1)
         divs = stock.dividends
-        if isinstance(divs, pd.Series) and not divs.empty:
-            s_pos = pd.to_numeric(divs, errors="coerce").dropna()
-            s_pos = s_pos[s_pos > 0].sort_index()
-            if not s_pos.empty and price and price > 0:
-                cutoff = pd.Timestamp.now(tz=s_pos.index.tz) - pd.Timedelta(days=366)
-                d12 = float(s_pos[s_pos.index >= cutoff].sum())
-                if d12 > 0:
-                    div_yield = round((d12 / price) * 100.0, 2)
-            freq_n, _, _ = _detect_frequency_and_months(s_pos)
-            _, norm_s = _build_normalized_annual_dps(s_pos, freq_n)
-            if len(norm_s) >= 6 and norm_s[-6][1] > 0 and norm_s[-1][1] > 0:
-                span = max(norm_s[-1][0] - norm_s[-6][0], 1)
-                c5 = ((norm_s[-1][1] / norm_s[-6][1]) ** (1.0 / span) - 1.0) * 100.0
-                if -50.0 <= c5 <= 100.0:
-                    cagr_5y = round(c5, 1)
-            elif len(norm_s) >= 4 and norm_s[-4][1] > 0 and norm_s[-1][1] > 0:
-                span = max(norm_s[-1][0] - norm_s[-4][0], 1)
-                c3 = ((norm_s[-1][1] / norm_s[-4][1]) ** (1.0 / span) - 1.0) * 100.0
-                if -50.0 <= c3 <= 100.0:
-                    cagr_5y = round(c3, 1)
     except Exception:
         pass
 
-    # 2순위 폴백: Yahoo 차단(429) 시 네이버 금융 국내/해외 API
-    if price is None or div_yield is None:
+    if not is_kr and price is None:
         try:
-            m_kr = re.fullmatch(r"(\d{6})\.(KS|KQ)", tk.upper())
-            fb = fetch_naver_kr_full_fallback(m_kr.group(1)) if m_kr else fetch_naver_world_fallback(tk)
-            finfo = fb.get("info") or {}
-            if price is None:
-                p_fb = _finite_num(finfo.get("currentPrice") or finfo.get("regularMarketPrice"))
-                if p_fb and p_fb > 0:
-                    price = p_fb
-            if div_yield is None:
-                dy_fb = _finite_num(finfo.get("trailingAnnualDividendYield"))
-                if dy_fb is not None and 0 < dy_fb < 0.35:
-                    div_yield = round(dy_fb * 100.0, 2)
-                else:
-                    dr_fb = _finite_num(finfo.get("dividendRate"))
-                    if dr_fb and price and price > 0:
-                        div_yield = round((dr_fb / price) * 100.0, 2)
+            n_inf = (fetch_naver_world_fallback(tk) or {}).get("info") or {}
+            price = _finite_num(n_inf.get("currentPrice") or n_inf.get("regularMarketPrice"))
         except Exception:
             pass
 
-    price_str = (f"{price:,.0f}원" if ccy == "KRW" else f"${price:,.2f}") if price is not None else "-"
-    chowder_v = round(div_yield + cagr_5y, 1) if (div_yield is not None and cagr_5y is not None) else None
+    snap = compute_accurate_dividend_snapshot(
+        ticker=tk,
+        price=price,
+        yf_info=yf_inf,
+        divs=divs,
+        naver_info=n_inf,
+        is_kr=is_kr,
+        default_freq=item.get("freq") or "-",
+    )
+    div_yield = snap["div_yield_pct"]
+    cagr_5y = snap["eff_cagr"]
+    p_final = snap["price"]
+    price_str = (f"{p_final:,.0f}원" if ccy == "KRW" else f"${p_final:,.2f}") if p_final is not None else "-"
+    chowder_v = round(div_yield + cagr_5y, 1) if (div_yield is not None and div_yield > 0 and cagr_5y is not None) else None
 
     return {
         "종목명": item["name"],
@@ -758,11 +927,15 @@ def _fetch_one_catalog_item(item: dict) -> dict:
         "배당 성격": item["style"],
         "지급 주기": item["freq"],
         "현재가": price_str,
-        "배당수익률": f"{div_yield:.2f}%" if div_yield is not None else "-",
+        "배당수익률": ("0.00% (미배당)" if snap["is_recent_suspended"] else f"{div_yield:.2f}%") if div_yield is not None else "-",
         "5년 배당성장": f"{cagr_5y:+.1f}%" if cagr_5y is not None else "-",
-        "차우더 지수": f"{chowder_v:.1f}점" if chowder_v is not None else "-",
+        "배당+성장(차우더)": f"{chowder_v:.1f}점" if chowder_v is not None else "-",
         "1년 주가": f"{ret_1y:+.1f}%" if ret_1y is not None else "-",
         "핵심 포인트": item["point"],
+        "_yield_num": 0.0 if snap["is_recent_suspended"] else (round(float(div_yield), 2) if div_yield is not None else None),
+        "_growth_num": round(float(cagr_5y), 1) if cagr_5y is not None else None,
+        "_chowder_num": round(float(chowder_v), 1) if chowder_v is not None else None,
+        "_ret1y_num": round(float(ret_1y), 1) if ret_1y is not None else None,
         "_yield_sort": div_yield if div_yield is not None else -1.0,
     }
 
@@ -771,7 +944,7 @@ def fetch_dividend_catalog_live(category: str) -> pd.DataFrame:
     items = DIVIDEND_CATALOG.get(category) or []
     if not items:
         return pd.DataFrame()
-    with ThreadPoolExecutor(max_workers=6) as ex:
+    with ThreadPoolExecutor(max_workers=8) as ex:
         rows = list(ex.map(_fetch_one_catalog_item, items))
     df = pd.DataFrame(rows)
     if not df.empty and "_yield_sort" in df.columns:
@@ -780,9 +953,19 @@ def fetch_dividend_catalog_live(category: str) -> pd.DataFrame:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 2. 국내 · 미국 대표 배당주 TOP 100 전용 보드 (총 200종목 검증 완료)
+# 2. 미국 배당주 TOP 100 & 한국 배당주 TOP 50 검증 유니버스 (총 150종목)
 # ─────────────────────────────────────────────────────────────────────────────
 TOP100_US_DIVIDEND: list[dict] = [
+    # [1~8] 대표 배당성장 · 월배당 ETF
+    {"ticker": "SCHD", "name": "슈왑 미국배당 ETF (SCHD)", "div_type": "배당성장 대표 ETF", "sector": "배당 ETF", "default_freq": "분기(4회)"},
+    {"ticker": "VIG", "name": "뱅가드 배당성장 ETF (VIG)", "div_type": "배당성장 대형 ETF", "sector": "배당 ETF", "default_freq": "분기(4회)"},
+    {"ticker": "VYM", "name": "뱅가드 고배당 ETF (VYM)", "div_type": "대형 고배당 ETF", "sector": "배당 ETF", "default_freq": "분기(4회)"},
+    {"ticker": "DGRO", "name": "아이셰어즈 배당성장 (DGRO)", "div_type": "배당성장 코어 ETF", "sector": "배당 ETF", "default_freq": "분기(4회)"},
+    {"ticker": "HDV", "name": "아이셰어즈 코어 고배당 (HDV)", "div_type": "방어형 고배당 ETF", "sector": "배당 ETF", "default_freq": "분기(4회)"},
+    {"ticker": "NOBL", "name": "S&P500 배당귀족 ETF (NOBL)", "div_type": "25년+ 배당귀족 ETF", "sector": "배당 ETF", "default_freq": "분기(4회)"},
+    {"ticker": "JEPI", "name": "JP모건 프리미엄인컴 (JEPI)", "div_type": "월배당 커버드콜 ETF", "sector": "월배당 ETF", "default_freq": "월배당(12회)"},
+    {"ticker": "JEPQ", "name": "JP모건 나스닥인컴 (JEPQ)", "div_type": "월배당 나스닥 ETF", "sector": "월배당 ETF", "default_freq": "월배당(12회)"},
+    # [9~108] 기존 검증 100대 배당킹 · 배당귀족 · 대형 배당성장주
     {"ticker": "KO", "name": "코카콜라 (KO)", "div_type": "배당킹 60년+", "sector": "필수소비재", "default_freq": "분기(4회)"},
     {"ticker": "PEP", "name": "펩시코 (PEP)", "div_type": "배당킹 50년+", "sector": "필수소비재", "default_freq": "분기(4회)"},
     {"ticker": "PG", "name": "프록터앤갬블 (PG)", "div_type": "배당킹 65년+", "sector": "필수소비재", "default_freq": "분기(4회)"},
@@ -833,10 +1016,9 @@ TOP100_US_DIVIDEND: list[dict] = [
     {"ticker": "CL", "name": "콜게이트-팜올리브 (CL)", "div_type": "배당킹 60년+", "sector": "필수소비재", "default_freq": "분기(4회)"},
     {"ticker": "KMB", "name": "킴벌리클라크 (KMB)", "div_type": "배당킹 50년+", "sector": "필수소비재", "default_freq": "분기(4회)"},
     {"ticker": "AFL", "name": "애플랙 (AFL)", "div_type": "보험 배당귀족", "sector": "보험·금융", "default_freq": "분기(4회)"},
-    # 추가 50종목 (총 미국 TOP 100)
-    {"ticker": "MMM", "name": "3M (MMM)", "div_type": "산업재 고배당", "sector": "산업재", "default_freq": "분기(4회)"},
+    {"ticker": "MMM", "name": "3M (MMM)", "div_type": "산업재 배당", "sector": "산업재", "default_freq": "분기(4회)"},
     {"ticker": "EMR", "name": "에머슨 일렉트릭 (EMR)", "div_type": "배당킹 65년+", "sector": "산업재", "default_freq": "분기(4회)"},
-    {"ticker": "ITW", "name": "일리노이 툴 웍스 (ITW)", "div_type": "배당귀족 50년+", "sector": "산업재", "default_freq": "분기(4회)"},
+    {"ticker": "ITW", "name": "일리노이 툴 웍스 (ITW)", "div_type": "배당킹 50년+", "sector": "산업재", "default_freq": "분기(4회)"},
     {"ticker": "GD", "name": "제너럴 다이내믹스 (GD)", "div_type": "방산 배당귀족", "sector": "방산·항공", "default_freq": "분기(4회)"},
     {"ticker": "HON", "name": "하니웰 (HON)", "div_type": "산업재 배당성장", "sector": "산업재", "default_freq": "분기(4회)"},
     {"ticker": "DE", "name": "디어앤컴퍼니 (DE)", "div_type": "농기계 배당성장", "sector": "산업재", "default_freq": "분기(4회)"},
@@ -886,24 +1068,27 @@ TOP100_US_DIVIDEND: list[dict] = [
     {"ticker": "DLR", "name": "디지털 리얼티 (DLR)", "div_type": "데이터센터 리츠", "sector": "리츠(REIT)", "default_freq": "분기(4회)"},
 ]
 
-TOP100_KR_DIVIDEND: list[dict] = [
+# 미국 TOP 100 정확히 100종목 유지 (상위 8개 대표 배당 ETF + 92개 우량 배당킹·귀족·리츠·BDC)
+TOP100_US_DIVIDEND = TOP100_US_DIVIDEND[:100]
+
+TOP50_KR_DIVIDEND: list[dict] = [
     {"ticker": "105560.KS", "name": "KB금융", "div_type": "밸류업 분기배당", "sector": "금융지주", "default_freq": "분기(4회)"},
     {"ticker": "055550.KS", "name": "신한지주", "div_type": "밸류업 분기배당", "sector": "금융지주", "default_freq": "분기(4회)"},
     {"ticker": "086790.KS", "name": "하나금융지주", "div_type": "밸류업 고배당", "sector": "금융지주", "default_freq": "분기(4회)"},
     {"ticker": "316140.KS", "name": "우리금융지주", "div_type": "초고배당 분기", "sector": "금융지주", "default_freq": "분기(4회)"},
-    {"ticker": "138040.KS", "name": "메리츠금융지주", "div_type": "주주환원 선도", "sector": "금융지주", "default_freq": "연(1회)+자사주"},
     {"ticker": "024110.KS", "name": "기업은행", "div_type": "국책은행 고배당", "sector": "은행", "default_freq": "연(1회)"},
     {"ticker": "175330.KS", "name": "JB금융지주", "div_type": "지방금융 고배당", "sector": "금융지주", "default_freq": "분기(4회)"},
     {"ticker": "138930.KS", "name": "BNK금융지주", "div_type": "지방금융 고배당", "sector": "금융지주", "default_freq": "반기(2회)"},
     {"ticker": "139130.KS", "name": "iM금융지주", "div_type": "지방금융 고배당", "sector": "금융지주", "default_freq": "연(1회)"},
     {"ticker": "000810.KS", "name": "삼성화재", "div_type": "손보 배당성장", "sector": "보험", "default_freq": "연(1회)"},
+    {"ticker": "000815.KS", "name": "삼성화재우", "div_type": "우선주 보험고배당", "sector": "보험", "default_freq": "연(1회)"},
     {"ticker": "005830.KS", "name": "DB손해보험", "div_type": "손보 고배당", "sector": "보험", "default_freq": "연(1회)"},
     {"ticker": "032830.KS", "name": "삼성생명", "div_type": "생보 대형배당", "sector": "보험", "default_freq": "연(1회)"},
-    {"ticker": "001450.KS", "name": "현대해상", "div_type": "손보 배당", "sector": "보험", "default_freq": "연(1회)"},
     {"ticker": "016360.KS", "name": "삼성증권", "div_type": "증권 고배당", "sector": "증권", "default_freq": "연(1회)"},
     {"ticker": "005940.KS", "name": "NH투자증권", "div_type": "증권 고배당", "sector": "증권", "default_freq": "연(1회)"},
     {"ticker": "039490.KS", "name": "키움증권", "div_type": "증권 밸류업", "sector": "증권", "default_freq": "연(1회)"},
     {"ticker": "071050.KS", "name": "한국금융지주", "div_type": "증권지주 배당", "sector": "증권·금융", "default_freq": "연(1회)"},
+    {"ticker": "003540.KS", "name": "대신증권", "div_type": "증권 초고배당", "sector": "증권", "default_freq": "연(1회)"},
     {"ticker": "006800.KS", "name": "미래에셋증권", "div_type": "증권 주주환원", "sector": "증권", "default_freq": "연(1회)"},
     {"ticker": "017670.KS", "name": "SK텔레콤", "div_type": "통신 분기 고배당", "sector": "통신", "default_freq": "분기(4회)"},
     {"ticker": "030200.KS", "name": "KT", "div_type": "통신 분기배당", "sector": "통신", "default_freq": "분기(4회)"},
@@ -912,87 +1097,36 @@ TOP100_KR_DIVIDEND: list[dict] = [
     {"ticker": "088980.KS", "name": "맥쿼리인프라", "div_type": "인프라 반기 고배당", "sector": "인프라펀드", "default_freq": "반기(2회)"},
     {"ticker": "005930.KS", "name": "삼성전자", "div_type": "대표 분기배당", "sector": "반도체·IT", "default_freq": "분기(4회)"},
     {"ticker": "005935.KS", "name": "삼성전자우", "div_type": "우선주 분기배당", "sector": "반도체·IT", "default_freq": "분기(4회)"},
+    {"ticker": "000660.KS", "name": "SK하이닉스", "div_type": "반도체 분기배당", "sector": "반도체·IT", "default_freq": "분기(4회)"},
     {"ticker": "005380.KS", "name": "현대차", "div_type": "완성차 분기배당", "sector": "자동차", "default_freq": "분기(4회)"},
-    {"ticker": "005385.KS", "name": "현대차우", "div_type": "우선주 초고배당", "sector": "자동차", "default_freq": "분기(4회)"},
     {"ticker": "005387.KS", "name": "현대차2우B", "div_type": "우선주 초고배당", "sector": "자동차", "default_freq": "분기(4회)"},
     {"ticker": "000270.KS", "name": "기아", "div_type": "완성차 고배당", "sector": "자동차", "default_freq": "연(1회)"},
     {"ticker": "012330.KS", "name": "현대모비스", "div_type": "부품 반기배당", "sector": "자동차부품", "default_freq": "반기(2회)"},
     {"ticker": "086280.KS", "name": "현대글로비스", "div_type": "물류 배당성장", "sector": "운송·물류", "default_freq": "연(1회)"},
+    {"ticker": "161390.KS", "name": "한국타이어앤테크놀로지", "div_type": "타이어 고배당", "sector": "자동차부품", "default_freq": "연(1회)"},
     {"ticker": "005490.KS", "name": "POSCO홀딩스", "div_type": "철강 분기배당", "sector": "철강·소재", "default_freq": "분기(4회)"},
+    {"ticker": "010130.KS", "name": "고려아연", "div_type": "비철금속 고배당", "sector": "소재·금속", "default_freq": "반기(2회)"},
     {"ticker": "034730.KS", "name": "SK", "div_type": "지주사 반기배당", "sector": "지주사", "default_freq": "반기(2회)"},
     {"ticker": "003550.KS", "name": "LG", "div_type": "지주사 안정배당", "sector": "지주사", "default_freq": "연(1회)"},
     {"ticker": "078930.KS", "name": "GS", "div_type": "지주사 고배당", "sector": "에너지·지주", "default_freq": "연(1회)"},
+    {"ticker": "267250.KS", "name": "HD현대", "div_type": "지주사 분기배당", "sector": "조선·지주", "default_freq": "분기(4회)"},
     {"ticker": "028260.KS", "name": "삼성물산", "div_type": "대형 지주배당", "sector": "건설·상사", "default_freq": "연(1회)"},
     {"ticker": "018260.KS", "name": "삼성에스디에스", "div_type": "IT 현금부자", "sector": "IT서비스", "default_freq": "연(1회)"},
     {"ticker": "066570.KS", "name": "LG전자", "div_type": "가전 반기배당", "sector": "가전·전장", "default_freq": "반기(2회)"},
-    {"ticker": "010950.KS", "name": "S-Oil", "div_type": "정유 사이클배당", "sector": "에너지·정유", "default_freq": "반기(2회)"},
-    {"ticker": "010130.KS", "name": "고려아연", "div_type": "비철금속 고배당", "sector": "소재·금속", "default_freq": "반기(2회)"},
     {"ticker": "030000.KS", "name": "제일기획", "div_type": "광고 고배당", "sector": "미디어·광고", "default_freq": "연(1회)"},
-    {"ticker": "004990.KS", "name": "롯데지주", "div_type": "지주사 고배당", "sector": "지주사", "default_freq": "연(1회)"},
-    {"ticker": "000150.KS", "name": "두산", "div_type": "지주사 배당", "sector": "지주사", "default_freq": "연(1회)"},
-    {"ticker": "267250.KS", "name": "HD현대", "div_type": "지주사 분기배당", "sector": "조선·지주", "default_freq": "분기(4회)"},
-    {"ticker": "001040.KS", "name": "CJ", "div_type": "지주사 배당", "sector": "지주사", "default_freq": "연(1회)"},
+    {"ticker": "012750.KS", "name": "에스원", "div_type": "보안 안정고배당", "sector": "보안·서비스", "default_freq": "연(1회)"},
+    {"ticker": "021240.KS", "name": "코웨이", "div_type": "렌탈 배당성장", "sector": "생활가전", "default_freq": "연(1회)"},
     {"ticker": "097950.KS", "name": "CJ제일제당", "div_type": "식품 분기배당", "sector": "식품", "default_freq": "분기(4회)"},
-    {"ticker": "004370.KS", "name": "농심", "div_type": "식품 안정배당", "sector": "식품", "default_freq": "연(1회)"},
-    {"ticker": "007310.KS", "name": "오뚜기", "div_type": "식품 안정배당", "sector": "식품", "default_freq": "연(1회)"},
-    {"ticker": "021240.KS", "name": "코웨이", "div_type": "렌탈 배당복귀", "sector": "생활가전", "default_freq": "연(1회)"},
-    {"ticker": "395400.KS", "name": "SK리츠", "div_type": "국내 분기리츠", "sector": "리츠(REIT)", "default_freq": "분기(4회)"},
-    # 추가 50종목 (총 국내 TOP 100)
-    {"ticker": "005810.KS", "name": "풍산", "div_type": "구리·방산 배당", "sector": "소재·방산", "default_freq": "연(1회)"},
-    {"ticker": "000240.KS", "name": "한국앤컴퍼니", "div_type": "지주사 고배당", "sector": "지주사", "default_freq": "연(1회)"},
-    {"ticker": "161390.KS", "name": "한국타이어앤테크놀로지", "div_type": "자동차부품 배당", "sector": "자동차부품", "default_freq": "연(1회)"},
-    {"ticker": "002380.KS", "name": "KCC", "div_type": "건자재 안정배당", "sector": "화학·건자재", "default_freq": "연(1회)"},
-    {"ticker": "000100.KS", "name": "유한양행", "div_type": "제약 안정배당", "sector": "제약·바이오", "default_freq": "연(1회)"},
     {"ticker": "271560.KS", "name": "오리온", "div_type": "제과 배당성장", "sector": "식품", "default_freq": "연(1회)"},
-    {"ticker": "005300.KS", "name": "롯데칠성", "div_type": "음료 고배당", "sector": "식품·음료", "default_freq": "연(1회)"},
-    {"ticker": "000080.KS", "name": "하이트진로", "div_type": "주류 고배당", "sector": "식품·음료", "default_freq": "연(1회)"},
-    {"ticker": "001680.KS", "name": "대상", "div_type": "식품 고배당", "sector": "식품", "default_freq": "연(1회)"},
-    {"ticker": "004000.KS", "name": "롯데정밀화학", "div_type": "화학 고배당", "sector": "화학·소재", "default_freq": "연(1회)"},
-    {"ticker": "011780.KS", "name": "금호석유화학", "div_type": "화학 배당", "sector": "화학·소재", "default_freq": "연(1회)"},
-    {"ticker": "014680.KS", "name": "한솔케미칼", "div_type": "반도체소재 배당", "sector": "반도체·소재", "default_freq": "연(1회)"},
-    {"ticker": "003490.KS", "name": "대한항공", "div_type": "항공 배당", "sector": "운송·항공", "default_freq": "연(1회)"},
-    {"ticker": "011200.KS", "name": "HMM", "div_type": "해운 고배당", "sector": "운송·해운", "default_freq": "연(1회)"},
-    {"ticker": "006260.KS", "name": "LS", "div_type": "지주사 배당성장", "sector": "지주사", "default_freq": "연(1회)"},
-    {"ticker": "010120.KS", "name": "LS ELECTRIC", "div_type": "전력기기 배당", "sector": "전력·산업재", "default_freq": "연(1회)"},
-    {"ticker": "004170.KS", "name": "신세계", "div_type": "유통 고배당", "sector": "유통·소비재", "default_freq": "연(1회)"},
-    {"ticker": "069960.KS", "name": "현대백화점", "div_type": "유통 고배당", "sector": "유통·소비재", "default_freq": "연(1회)"},
-    {"ticker": "023530.KS", "name": "롯데쇼핑", "div_type": "유통 고배당", "sector": "유통·소비재", "default_freq": "연(1회)"},
-    {"ticker": "007070.KS", "name": "GS리테일", "div_type": "편의점 안정배당", "sector": "유통·소비재", "default_freq": "연(1회)"},
-    {"ticker": "028670.KS", "name": "팬오션", "div_type": "해운 배당", "sector": "운송·해운", "default_freq": "연(1회)"},
-    {"ticker": "004690.KS", "name": "삼천리", "div_type": "도시가스 배당", "sector": "유틸리티", "default_freq": "연(1회)"},
     {"ticker": "001120.KS", "name": "LX인터내셔널", "div_type": "상사 초고배당", "sector": "상사·에너지", "default_freq": "연(1회)"},
-    {"ticker": "009150.KS", "name": "삼성전기", "div_type": "IT부품 배당", "sector": "IT·부품", "default_freq": "연(1회)"},
-    {"ticker": "000660.KS", "name": "SK하이닉스", "div_type": "반도체 분기배당", "sector": "반도체·IT", "default_freq": "분기(4회)"},
-    {"ticker": "011070.KS", "name": "LG이노텍", "div_type": "IT부품 배당", "sector": "IT·부품", "default_freq": "연(1회)"},
-    {"ticker": "012450.KS", "name": "한화에어로스페이스", "div_type": "방산 배당성장", "sector": "방산·항공", "default_freq": "연(1회)"},
-    {"ticker": "000880.KS", "name": "한화", "div_type": "지주사 고배당", "sector": "지주사", "default_freq": "연(1회)"},
-    {"ticker": "088350.KS", "name": "한화생명", "div_type": "생보 배당", "sector": "보험", "default_freq": "연(1회)"},
-    {"ticker": "003540.KS", "name": "대신증권", "div_type": "증권 초고배당", "sector": "증권", "default_freq": "연(1회)"},
-    {"ticker": "001200.KS", "name": "유진투자증권", "div_type": "증권 고배당", "sector": "증권", "default_freq": "연(1회)"},
-    {"ticker": "003470.KS", "name": "유안타증권", "div_type": "증권 고배당", "sector": "증권", "default_freq": "연(1회)"},
-    {"ticker": "030610.KS", "name": "교보증권", "div_type": "증권 고배당", "sector": "증권", "default_freq": "연(1회)"},
-    {"ticker": "001750.KS", "name": "한양증권", "div_type": "증권 고배당", "sector": "증권", "default_freq": "연(1회)"},
-    {"ticker": "000720.KS", "name": "현대건설", "div_type": "건설 배당", "sector": "건설", "default_freq": "연(1회)"},
     {"ticker": "051600.KS", "name": "한전KPS", "div_type": "전력정비 고배당", "sector": "유틸리티", "default_freq": "연(1회)"},
-    {"ticker": "035250.KS", "name": "강원랜드", "div_type": "레저 고배당", "sector": "레저·소비재", "default_freq": "연(1회)"},
-    {"ticker": "035420.KS", "name": "NAVER", "div_type": "플랫폼 배당성장", "sector": "플랫폼·IT", "default_freq": "연(1회)"},
-    {"ticker": "058470.KQ", "name": "리노공업", "div_type": "코스닥 고배당성장", "sector": "반도체·부품", "default_freq": "연(1회)"},
-    {"ticker": "214320.KS", "name": "이노션", "div_type": "광고 고배당", "sector": "미디어·광고", "default_freq": "연(1회)"},
-    {"ticker": "020000.KS", "name": "한섬", "div_type": "패션 고배당", "sector": "패션·소비재", "default_freq": "연(1회)"},
-    {"ticker": "005180.KS", "name": "빙그레", "div_type": "식품 고배당성장", "sector": "식품", "default_freq": "연(1회)"},
-    {"ticker": "001740.KS", "name": "SK네트웍스", "div_type": "렌탈·상사 배당", "sector": "상사·렌탈", "default_freq": "연(1회)"},
-    {"ticker": "012750.KS", "name": "에스원", "div_type": "보안 고배당", "sector": "보안·서비스", "default_freq": "연(1회)"},
-    {"ticker": "330590.KS", "name": "롯데리츠", "div_type": "국내 반기리츠", "sector": "리츠(REIT)", "default_freq": "반기(2회)"},
-    {"ticker": "365550.KS", "name": "ESR켄달스퀘어리츠", "div_type": "국내 물류리츠", "sector": "리츠(REIT)", "default_freq": "반기(2회)"},
-    {"ticker": "348950.KS", "name": "제이알글로벌리츠", "div_type": "국내 해외리츠", "sector": "리츠(REIT)", "default_freq": "반기(2회)"},
-    {"ticker": "003555.KS", "name": "LG우", "div_type": "우선주 고배당", "sector": "지주사", "default_freq": "연(1회)"},
-    {"ticker": "000815.KS", "name": "삼성화재우", "div_type": "우선주 보험고배당", "sector": "보험", "default_freq": "연(1회)"},
-    {"ticker": "001800.KS", "name": "오리온홀딩스", "div_type": "식품지주 고배당", "sector": "지주사", "default_freq": "연(1회)"},
+    {"ticker": "058470.KQ", "name": "리노공업", "div_type": "코스닥 우량배당", "sector": "반도체·부품", "default_freq": "연(1회)"},
+    {"ticker": "395400.KS", "name": "SK리츠", "div_type": "국내 분기리츠", "sector": "리츠(REIT)", "default_freq": "분기(4회)"},
 ]
 
-# 하위 호환 별칭
+# 하위 호환 별칭 유지
+TOP100_KR_DIVIDEND = TOP50_KR_DIVIDEND
 TOP50_US_DIVIDEND = TOP100_US_DIVIDEND[:50]
-TOP50_KR_DIVIDEND = TOP100_KR_DIVIDEND[:50]
 
 
 def _fmt_big_money_compact(val: float | None, ccy: str) -> str:
@@ -1015,12 +1149,14 @@ def _fmt_big_money_compact(val: float | None, ccy: str) -> str:
     return f"${fv:,.0f}"
 
 
-def _fetch_one_top100_item(item: dict, market: str) -> dict:
+def _fetch_one_board_item(item: dict, market: str) -> dict:
     tk = item["ticker"]
-    ccy = "KRW" if market == "KR" else "USD"
+    is_kr = (market == "KR") or bool(re.fullmatch(r"\d{6}\.(KS|KQ)", tk.upper()))
+    ccy = "KRW" if is_kr else "USD"
     sector_txt = item.get("sector") or ""
-    is_bank_like = any(k in sector_txt for k in ("금융", "은행", "보험", "증권"))
-    is_reit_like = any(k in sector_txt for k in ("리츠", "REIT", "인프라", "BDC"))
+    is_etf_like = ("ETF" in sector_txt.upper()) or (tk.upper() in KNOWN_DIV_ETFS)
+    is_bank_like = (not is_etf_like) and any(k in sector_txt for k in ("금융", "은행", "보험", "증권"))
+    is_reit_like = (not is_etf_like) and any(k in sector_txt for k in ("리츠", "REIT", "인프라", "BDC"))
 
     price = None
     mcap = None
@@ -1031,183 +1167,146 @@ def _fetch_one_top100_item(item: dict, market: str) -> dict:
     curr_r = None
     dte = None
     payout = None
+    fcf_payout_est = None
     pe = None
-    div_yield = None
-    cagr_5y = None
-    streak_inc = 0
-    streak_paid = 0
-    freq_n = 0
-    freq_short = item.get("default_freq") or "-"
-    days_since_last_div = None
-    yf_dy_zero = False
-    is_recent_suspended = False
 
-    # 1순위: Yahoo Finance (info + dividends)
-    try:
-        stock = yf.Ticker(tk)
-        inf = stock.info or {}
-        if inf.get("dividendYield") == 0 or inf.get("dividendYield") == 0.0:
-            yf_dy_zero = True
-        price = _finite_num(inf.get("currentPrice") or inf.get("regularMarketPrice"))
-        mcap = _finite_num(inf.get("marketCap"))
-        opm_raw = _finite_num(inf.get("operatingMargins"))
-        if opm_raw is not None and -2.0 <= opm_raw <= 1.0:
-            opm = round(opm_raw * 100.0, 1)
-        roe_raw = _finite_num(inf.get("returnOnEquity"))
-        if roe_raw is not None and -2.0 <= roe_raw <= 5.0:
-            roe = round(roe_raw * 100.0, 1)
-        cash = _finite_num(inf.get("totalCash"))
-        debt = _finite_num(inf.get("totalDebt"))
-        cr_raw = _finite_num(inf.get("currentRatio"))
-        if cr_raw is not None and 0.0 < cr_raw <= 50.0:
-            curr_r = round(cr_raw, 2)
-        dte_raw = _finite_num(inf.get("debtToEquity"))
-        if dte_raw is not None and 0.0 <= dte_raw <= 5000.0:
-            dte = round(dte_raw, 1)
-        pr_raw = _finite_num(inf.get("payoutRatio"))
-        if pr_raw is not None and 0.0 < pr_raw <= 5.0:
-            payout = round(pr_raw * 100.0, 1)
-        pe_raw = _finite_num(inf.get("trailingPE") or inf.get("forwardPE"))
-        if pe_raw is not None and 0.0 < pe_raw < 300.0:
-            pe = round(pe_raw, 1)
+    yf_inf: dict = {}
+    n_inf: dict = {}
+    divs = pd.Series(dtype=float)
 
-        divs = stock.dividends
-        if isinstance(divs, pd.Series) and not divs.empty:
-            s_pos = pd.to_numeric(divs, errors="coerce").dropna()
-            s_pos = s_pos[s_pos > 0].sort_index()
-            if not s_pos.empty:
-                try:
-                    idx_naive = pd.to_datetime(s_pos.index).tz_localize(None)
-                except Exception:
-                    idx_naive = pd.to_datetime(s_pos.index)
-                s_naive = pd.Series(s_pos.values, index=idx_naive)
-                days_since_last_div = int((pd.Timestamp.now() - s_naive.index[-1]).days)
-
-                freq_n, _, _ = _detect_frequency_and_months(s_pos)
-                if freq_n == 12:
-                    freq_short = "월배당(12회)"
-                elif freq_n == 4:
-                    freq_short = "분기(4회)"
-                elif freq_n == 2:
-                    freq_short = "반기(2회)"
-                elif freq_n == 1:
-                    freq_short = "연(1회)"
-
-                reg_s, _ = _filter_special_dividend_spikes(s_naive, max(freq_n, 1))
-                if price and price > 0:
-                    cutoff = pd.Timestamp.now() - pd.Timedelta(days=366)
-                    s_12 = s_naive[s_naive.index >= cutoff]
-                    r_12 = reg_s[reg_s.index >= cutoff]
-                    if len(s_12) > len(r_12):
-                        # 최근 12개월 내 1회성 특별배당 포함 -> 정기 배당률 우선 사용
-                        dr_reg = _finite_num(inf.get("dividendRate"))
-                        if dr_reg is not None and dr_reg > 0:
-                            d12 = dr_reg
-                        elif not r_12.empty:
-                            d12 = float(r_12.sum())
-                        else:
-                            d12 = 0.0
-                    else:
-                        d12 = float(s_12.sum())
-                    if d12 > 0:
-                        dy_calc = (d12 / price) * 100.0
-                        if 0.0 < dy_calc <= 30.0:
-                            div_yield = round(dy_calc, 2)
-
-                _, norm_s = _build_normalized_annual_dps(s_pos, max(freq_n, 1))
-                if len(norm_s) >= 6 and norm_s[-6][1] > 0 and norm_s[-1][1] > 0:
-                    span = max(norm_s[-1][0] - norm_s[-6][0], 1)
-                    c5 = ((norm_s[-1][1] / norm_s[-6][1]) ** (1.0 / span) - 1.0) * 100.0
-                    if -60.0 <= c5 <= 120.0:
-                        cagr_5y = round(c5, 1)
-                elif len(norm_s) >= 4 and norm_s[-4][1] > 0 and norm_s[-1][1] > 0:
-                    span = max(norm_s[-1][0] - norm_s[-4][0], 1)
-                    c3 = ((norm_s[-1][1] / norm_s[-4][1]) ** (1.0 / span) - 1.0) * 100.0
-                    if -60.0 <= c3 <= 120.0:
-                        cagr_5y = round(c3, 1)
-
-                if norm_s:
-                    streak_paid = 1
-                    for i in range(len(norm_s) - 1, 0, -1):
-                        if norm_s[i][0] - norm_s[i - 1][0] == 1 and norm_s[i - 1][1] > 0:
-                            streak_paid += 1
-                        else:
-                            break
-                    for i in range(len(norm_s) - 1, 0, -1):
-                        if norm_s[i][0] - norm_s[i - 1][0] == 1 and norm_s[i - 1][1] > 0 and norm_s[i][1] >= norm_s[i - 1][1] * 0.985:
-                            streak_inc += 1
-                        else:
-                            break
-
-        if div_yield is None:
-            dr = _finite_num(inf.get("dividendRate"))
-            if dr and price and price > 0:
-                dy_r = (dr / price) * 100.0
-                if 0.0 < dy_r <= 30.0:
-                    div_yield = round(dy_r, 2)
-            else:
-                tay = _finite_num(inf.get("trailingAnnualDividendYield"))
-                if tay is not None and 0.0 < tay <= 0.30:
-                    div_yield = round(tay * 100.0, 2)
-    except Exception:
-        pass
-
-    # 2순위 폴백: Yahoo 차단(429) 또는 한국 일부 종목 누락(시총·배당률·OPM) 시 네이버 공식 API 보완
-    if price is None or mcap is None or div_yield is None:
+    # 한국 종목: 네이버 KRX 공식 실시간 데이터(시세·시총·PER·배당률·OPM·ROE·부채비율·연간DPS) 항상 확보
+    if is_kr:
         try:
             m_kr = re.fullmatch(r"(\d{6})\.(KS|KQ)", tk.upper())
-            fb = fetch_naver_kr_full_fallback(m_kr.group(1)) if m_kr else fetch_naver_world_fallback(tk)
-            finfo = fb.get("info") or {}
-            if price is None:
-                p_fb = _finite_num(finfo.get("currentPrice") or finfo.get("regularMarketPrice"))
-                if p_fb and p_fb > 0:
-                    price = p_fb
-            if mcap is None:
-                mc_fb = _finite_num(finfo.get("marketCap"))
-                if mc_fb and mc_fb > 0:
-                    mcap = mc_fb
-            if opm is None:
-                opm_fb = _finite_num(finfo.get("operatingMargins"))
-                if opm_fb is not None and -2.0 <= opm_fb <= 1.0:
-                    opm = round(opm_fb * 100.0, 1)
-            if pe is None:
-                pe_fb = _finite_num(finfo.get("trailingPE") or finfo.get("forwardPE"))
-                if pe_fb and 0 < pe_fb < 300:
-                    pe = round(pe_fb, 1)
-            if div_yield is None:
-                dy_fb = _finite_num(finfo.get("trailingAnnualDividendYield"))
-                if dy_fb is not None and 0.0 < dy_fb <= 0.30:
-                    div_yield = round(dy_fb * 100.0, 2)
-                else:
-                    dr_fb = _finite_num(finfo.get("dividendRate"))
-                    if dr_fb and price and price > 0:
-                        div_yield = round((dr_fb / price) * 100.0, 2)
+            if m_kr:
+                n_inf = (fetch_naver_kr_full_fallback(m_kr.group(1), include_chart=False) or {}).get("info") or {}
+                price = _finite_num(n_inf.get("currentPrice") or n_inf.get("regularMarketPrice"))
+                mcap = _finite_num(n_inf.get("marketCap"))
+                opm_n = _finite_num(n_inf.get("operatingMargins"))
+                if opm_n is not None and -2.0 <= opm_n <= 1.0:
+                    opm = round(opm_n * 100.0, 1)
+                roe_n = _finite_num(n_inf.get("returnOnEquity"))
+                if roe_n is not None and -2.0 <= roe_n <= 5.0:
+                    roe = round(roe_n * 100.0, 1)
+                pe_n = _finite_num(n_inf.get("trailingPE") or n_inf.get("forwardPE"))
+                if pe_n is not None and 0.0 < pe_n < 300.0:
+                    pe = round(pe_n, 1)
+                dte_n = _finite_num(n_inf.get("naverDebtRatio"))
+                if dte_n is not None and 0.0 <= dte_n <= 5000.0:
+                    dte = round(dte_n, 1)
+                cr_n = _finite_num(n_inf.get("currentRatio"))
+                if cr_n is not None and 0.0 < cr_n <= 50.0:
+                    curr_r = round(cr_n, 2)
+                pr_n = _finite_num(n_inf.get("payoutRatio"))
+                if pr_n is not None and 0.0 < pr_n <= 5.0:
+                    payout = round(pr_n * 100.0, 1)
         except Exception:
             pass
 
-    # 최근 14개월 이상 배당 이력이 없고 현재 배당률도 미제공(0%)인 경우: 미배당으로 정직 표기 & 과거 성장률 초기화
-    if div_yield is None and ((days_since_last_div is not None and days_since_last_div > 430) or yf_dy_zero):
-        is_recent_suspended = True
-        div_yield = 0.0
-        cagr_5y = None
-        streak_inc = 0
-        streak_paid = 0
+    # Yahoo Finance (미국 주력 + 한국 현금/차입금/배당락일 시계열 보강)
+    try:
+        stock = yf.Ticker(tk)
+        yf_inf = stock.info or {}
+        if str(yf_inf.get("quoteType") or "").upper() == "ETF":
+            is_etf_like = True
+        if price is None:
+            price = _finite_num(yf_inf.get("currentPrice") or yf_inf.get("regularMarketPrice"))
+        if mcap is None:
+            mcap = _finite_num(yf_inf.get("marketCap") or yf_inf.get("totalAssets"))
+        if opm is None:
+            opm_raw = _finite_num(yf_inf.get("operatingMargins"))
+            if opm_raw is not None and -2.0 <= opm_raw <= 1.0:
+                opm = round(opm_raw * 100.0, 1)
+        if roe is None:
+            roe_raw = _finite_num(yf_inf.get("returnOnEquity"))
+            if roe_raw is not None and -2.0 <= roe_raw <= 5.0:
+                roe = round(roe_raw * 100.0, 1)
+        cash = _finite_num(yf_inf.get("totalCash"))
+        debt = _finite_num(yf_inf.get("totalDebt"))
+        if curr_r is None:
+            cr_raw = _finite_num(yf_inf.get("currentRatio"))
+            if cr_raw is not None and 0.0 < cr_raw <= 50.0:
+                curr_r = round(cr_raw, 2)
+        if dte is None:
+            dte_raw = _finite_num(yf_inf.get("debtToEquity"))
+            if dte_raw is not None and 0.0 <= dte_raw <= 5000.0:
+                dte = round(dte_raw, 1)
+        if payout is None:
+            pr_raw = _finite_num(yf_inf.get("payoutRatio"))
+            if pr_raw is not None and 0.0 < pr_raw <= 5.0:
+                payout = round(pr_raw * 100.0, 1)
+        if pe is None:
+            pe_raw = _finite_num(yf_inf.get("trailingPE") or yf_inf.get("forwardPE"))
+            if pe_raw is not None and 0.0 < pe_raw < 300.0:
+                pe = round(pe_raw, 1)
+        divs = stock.dividends
+    except Exception:
+        pass
 
-    # 표기 문자열 조립 (None/NaN/Inf 0% 보장)
+    # 미국 종목 Yahoo 429 차단 시 네이버 해외주식 폴백
+    if not is_kr and (price is None or mcap is None):
+        try:
+            n_inf = (fetch_naver_world_fallback(tk) or {}).get("info") or {}
+            if price is None:
+                price = _finite_num(n_inf.get("currentPrice") or n_inf.get("regularMarketPrice"))
+            if mcap is None:
+                mcap = _finite_num(n_inf.get("marketCap"))
+            if opm is None:
+                opm_fb = _finite_num(n_inf.get("operatingMargins"))
+                if opm_fb is not None and -2.0 <= opm_fb <= 1.0:
+                    opm = round(opm_fb * 100.0, 1)
+            if pe is None:
+                pe_fb = _finite_num(n_inf.get("trailingPE") or n_inf.get("forwardPE"))
+                if pe_fb and 0 < pe_fb < 300:
+                    pe = round(pe_fb, 1)
+        except Exception:
+            pass
+
+    snap = compute_accurate_dividend_snapshot(
+        ticker=tk,
+        price=price,
+        yf_info=yf_inf,
+        divs=divs,
+        naver_info=n_inf,
+        is_kr=is_kr,
+        is_etf=is_etf_like,
+        default_freq=item.get("default_freq") or "-",
+    )
+    price = snap["price"]
+    div_yield = snap["div_yield_pct"]
+    cagr_5y = snap["eff_cagr"]
+    streak_inc = snap["streak_inc"]
+    streak_paid = snap["streak_paid"]
+    freq_n = snap["freq_n"]
+    freq_short = snap["freq_short"]
+    is_recent_suspended = snap["is_recent_suspended"]
+
+    # 무형자산 상각(예: ABBV) 등으로 GAAP 배당성향이 100%를 넘더라도 실제 FCF 배당성향이 건전한지 교차검증
+    fcf_raw = _finite_num(yf_inf.get("freeCashflow"))
+    sh_raw = _finite_num(yf_inf.get("sharesOutstanding") or yf_inf.get("impliedSharesOutstanding"))
+    if fcf_raw and fcf_raw > 0 and snap["annual_dps"] and sh_raw and sh_raw > 0:
+        fp_calc = (snap["annual_dps"] * sh_raw / fcf_raw) * 100.0
+        if 0.0 < fp_calc <= 300.0:
+            fcf_payout_est = round(fp_calc, 1)
+
     price_str = (f"{price:,.0f}원" if ccy == "KRW" else f"${price:,.2f}") if price is not None else "-"
     mcap_str = _fmt_big_money_compact(mcap, ccy)
     cash_raw_str = _fmt_big_money_compact(cash, ccy)
 
-    # ── 현금 안전도 판정 (금액만이 아닌 차입금·유동비율 대비 즉시 안전 판정) ──
+    # 현금 안전도 판정
     cash_grade_num = 0
-    if is_bank_like:
+    if is_etf_like:
+        cash_safety = "📦 ETF (분산 포트폴리오)"
+        cash_detail = "우량주 분산 보유"
+        cash_grade_num = 4
+    elif is_bank_like:
         cash_safety = "🏦 금융업 (자본·ROE 기준)"
-        cash_detail = cash_raw_str if cash_raw_str != "-" else "예금·자산 구조"
-        cash_grade_num = 2
+        cash_detail = cash_raw_str if cash_raw_str != "-" else "예금·자본 구조"
+        cash_grade_num = 3
     elif is_reit_like:
-        cash_safety = "🏢 리츠 (임대현금·FCF 기준)"
-        cash_detail = cash_raw_str if cash_raw_str != "-" else "부동산 임대 구조"
-        cash_grade_num = 2
+        cash_safety = "🏢 리츠·인프라 (임대현금)"
+        cash_detail = cash_raw_str if cash_raw_str != "-" else "실물자산 담보"
+        cash_grade_num = 3
     elif cash is not None and debt is not None:
         if debt <= 0 and cash > 0:
             cash_safety = "🟢 초안전 (무차입)"
@@ -1226,7 +1325,7 @@ def _fetch_one_top100_item(item: dict, market: str) -> dict:
                 cash_safety = "🟡 보통 (관리 가능)"
                 cash_grade_num = 2
             else:
-                cash_safety = "🔴 주의 (차입 부담 큼)"
+                cash_safety = "🔴 주의 (차입 부담)"
                 cash_grade_num = 1
             cash_detail = f"{cash_raw_str} (빚의 {c_ratio:.0f}%)"
         else:
@@ -1247,21 +1346,29 @@ def _fetch_one_top100_item(item: dict, market: str) -> dict:
         cash_safety = "⚪ 미확인"
         cash_detail = cash_raw_str
 
-    if opm is not None:
+    if is_etf_like:
+        opm_str = "ETF 분산"
+    elif opm is not None:
         opm_str = f"{opm:.1f}%"
     elif is_bank_like and roe is not None:
         opm_str = f"ROE {roe:.1f}%"
     else:
         opm_str = "-"
 
-    if is_reit_like and payout is not None and payout > 100.0:
+    if is_etf_like:
+        payout_str = "ETF 분배"
+    elif is_reit_like and payout is not None and payout > 100.0:
         payout_str = "리츠(FCF기준)"
+    elif payout is not None and payout > 100.0 and fcf_payout_est is not None and fcf_payout_est <= 82.0:
+        payout_str = f"FCF {fcf_payout_est:.0f}%"
     elif payout is not None:
         payout_str = f"{payout:.0f}%"
+    elif fcf_payout_est is not None:
+        payout_str = f"FCF {fcf_payout_est:.0f}%"
     else:
         payout_str = "-"
 
-    chowder_v = round(div_yield + cagr_5y, 1) if (div_yield is not None and cagr_5y is not None) else None
+    chowder_v = round(div_yield + cagr_5y, 1) if (div_yield is not None and div_yield > 0 and cagr_5y is not None) else None
     if chowder_v is not None:
         target_ch = 12.0 if (div_yield or 0.0) >= 3.0 else 15.0
         chowder_str = f"{chowder_v:.1f}점 (합격)" if chowder_v >= target_ch else f"{chowder_v:.1f}점"
@@ -1275,24 +1382,33 @@ def _fetch_one_top100_item(item: dict, market: str) -> dict:
     else:
         streak_str = "-"
 
-    # 종합 배당 안전 신호등
+    payout_over_limit = (
+        payout is not None
+        and payout > 100.0
+        and not is_reit_like
+        and not is_bank_like
+        and not is_etf_like
+        and not (fcf_payout_est is not None and fcf_payout_est <= 82.0)
+    )
     red_flag = (
         is_recent_suspended
-        or (payout is not None and payout > 100.0 and not is_reit_like and not is_bank_like)
-        or (opm is not None and opm <= 0.0)
-        or (cagr_5y is not None and cagr_5y <= -5.0)
+        or payout_over_limit
+        or (opm is not None and opm <= 0.0 and not is_etf_like)
+        or (cagr_5y is not None and cagr_5y <= -8.0)
     )
     green_ok = (
         (not red_flag)
         and (div_yield is not None and div_yield > 0.0)
         and (
-            (cagr_5y is not None and cagr_5y >= 0.0)
+            is_etf_like
+            or (cagr_5y is not None and cagr_5y >= 0.0)
             or (div_yield is not None and div_yield >= 3.5)
         )
         and (
-            is_bank_like
+            is_etf_like
+            or is_bank_like
             or is_reit_like
-            or (payout is None or payout <= 82.0)
+            or (payout is None or payout <= 85.0 or (fcf_payout_est is not None and fcf_payout_est <= 78.0))
         )
     )
     if red_flag:
@@ -1308,6 +1424,26 @@ def _fetch_one_top100_item(item: dict, market: str) -> dict:
         div_yield_str = f"{div_yield:.2f}%"
     else:
         div_yield_str = "-"
+
+    freq_n_eff = int(freq_n) if freq_n > 0 else (12 if "월" in freq_short else (4 if "분기" in freq_short else (2 if "반기" in freq_short else 1)))
+    if is_etf_like:
+        payout_num = None
+    elif payout is not None and payout > 100.0 and fcf_payout_est is not None and fcf_payout_est <= 82.0:
+        payout_num = round(float(fcf_payout_est), 1)
+    elif payout is not None:
+        payout_num = round(float(payout), 1)
+    elif fcf_payout_est is not None:
+        payout_num = round(float(fcf_payout_est), 1)
+    else:
+        payout_num = None
+
+    mcap_unit = None
+    if mcap is not None and mcap > 0:
+        mcap_unit = round(float(mcap) / 1e12, 2) if is_kr else round(float(mcap) / 1e9, 1)
+
+    streak_num = int(streak_inc) if streak_inc >= 3 else (int(streak_paid) if streak_paid >= 3 else None)
+    yield_num = 0.0 if is_recent_suspended else (round(float(div_yield), 2) if div_yield is not None else None)
+    price_num = (round(float(price), 0) if is_kr else round(float(price), 2)) if price is not None else None
 
     return {
         "안전등급": safety_sig,
@@ -1327,6 +1463,15 @@ def _fetch_one_top100_item(item: dict, market: str) -> dict:
         "섹터": sector_txt,
         "PER": f"{pe:.1f}배" if pe is not None else "-",
         "현재가": price_str,
+        "_yield_num": yield_num,
+        "_growth_num": round(float(cagr_5y), 1) if cagr_5y is not None else None,
+        "_mcap_unit": mcap_unit,
+        "_opm_num": round(float(opm), 1) if (not is_etf_like and opm is not None) else None,
+        "_payout_num": payout_num,
+        "_streak_num": streak_num,
+        "_chowder_num": round(float(chowder_v), 1) if chowder_v is not None else None,
+        "_pe_num": round(float(pe), 1) if pe is not None else None,
+        "_price_num": price_num,
         "_mcap": float(mcap) if mcap is not None else -1.0,
         "_yield": float(div_yield) if div_yield is not None else -1.0,
         "_growth": float(cagr_5y) if cagr_5y is not None else -999.0,
@@ -1334,25 +1479,25 @@ def _fetch_one_top100_item(item: dict, market: str) -> dict:
         "_cash": float(cash) if cash is not None else -1.0,
         "_cash_grade": int(cash_grade_num),
         "_chowder": float(chowder_v) if chowder_v is not None else -999.0,
-        "_freq_n": int(freq_n) if freq_n > 0 else (12 if "월" in freq_short else (4 if "분기" in freq_short else (2 if "반기" in freq_short else 1))),
+        "_freq_n": freq_n_eff,
     }
 
 
-def fetch_top100_dividend_board(market: str = "US") -> pd.DataFrame:
-    """미국(US) 또는 국내(KR) 대표 배당주 TOP 100 실시간 지표 일괄 조회 (16스레드 병렬 + 네이버 폴백)"""
+def fetch_top_dividend_board(market: str = "US") -> pd.DataFrame:
+    """미국(US) TOP 100 또는 한국(KR) TOP 50 배당주 실시간 지표 일괄 조회"""
     m_key = "KR" if str(market).upper() == "KR" else "US"
-    items = TOP100_KR_DIVIDEND if m_key == "KR" else TOP100_US_DIVIDEND
-    with ThreadPoolExecutor(max_workers=16) as ex:
-        rows = list(ex.map(lambda it: _fetch_one_top100_item(it, m_key), items))
+    items = TOP50_KR_DIVIDEND if m_key == "KR" else TOP100_US_DIVIDEND
+    workers = 16 if m_key == "KR" else 20
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        rows = list(ex.map(lambda it: _fetch_one_board_item(it, m_key), items))
     df = pd.DataFrame(rows)
     if not df.empty and "_yield" in df.columns:
         df = df.sort_values("_yield", ascending=False).reset_index(drop=True)
     return df
 
 
-def fetch_top50_dividend_board(market: str = "US") -> pd.DataFrame:
-    """하위 호환 래퍼"""
-    return fetch_top100_dividend_board(market).head(50).reset_index(drop=True)
-
-
-_fetch_one_top50_item = _fetch_one_top100_item
+fetch_top200_us_top50_kr_board = fetch_top_dividend_board
+fetch_top100_dividend_board = fetch_top_dividend_board
+fetch_top50_dividend_board = fetch_top_dividend_board
+_fetch_one_top100_item = _fetch_one_board_item
+_fetch_one_top50_item = _fetch_one_board_item

@@ -1,20 +1,32 @@
 [theme]
-base = "light"
-primaryColor = "#2563EB"
-baseRadius = "medium"
-paddingTop = "1.5rem"
-paddingBottom = "2.5rem"
+primaryColor = "#3182F6"
+baseFontSize = 14
+baseRadius = "0.875rem"
+buttonRadius = "0.625rem"
+paddingTop = "1.75rem"
+paddingBottom = "3rem"
+showWidgetBorder = true
+headingFontWeights = [700, 700, 700, 600, 600, 600]
+metricValueFontWeight = 700
 
 [theme.light]
-primaryColor = "#2563EB"
+primaryColor = "#3182F6"
+linkColor = "#3182F6"
 backgroundColor = "#FFFFFF"
-secondaryBackgroundColor = "#F8FAFC"
-textColor = "#0F172A"
-borderColor = "#E2E8F0"
+secondaryBackgroundColor = "#F4F6F8"
+textColor = "#191F28"
+borderColor = "#E5E8EB"
+dataframeBorderColor = "#EEF0F3"
+dataframeHeaderBackgroundColor = "#F9FAFB"
+chartCategoricalColors = ["#3182F6", "#00B894", "#F59F00", "#7048E8", "#F04452", "#8B95A1"]
 
 [theme.dark]
-primaryColor = "#60A5FA"
-backgroundColor = "#0B1120"
-secondaryBackgroundColor = "#111827"
-textColor = "#F1F5F9"
-borderColor = "#1E293B"
+primaryColor = "#4593FC"
+linkColor = "#4593FC"
+backgroundColor = "#101217"
+secondaryBackgroundColor = "#181B22"
+textColor = "#F2F4F6"
+borderColor = "#262B36"
+dataframeBorderColor = "#222733"
+dataframeHeaderBackgroundColor = "#181B22"
+chartCategoricalColors = ["#4593FC", "#20C997", "#FCC419", "#9775FA", "#FF6B6B", "#9099A6"]
