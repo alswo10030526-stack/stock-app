@@ -30,6 +30,7 @@ def _reload_stale_local_modules() -> None:
         "decision_engine",
         "quant_engine",
         "v22_research_terminal",
+        "insights_feed_engine",
     )
     for name in local_names:
         mod = sys.modules.get(name)
@@ -97,8 +98,16 @@ from quant_engine import (
     compute_stock_defense_backtest,
 )
 from v22_research_terminal import build_v22_company_payload, render_v22_terminal_html
+from insights_feed_engine import (
+    ANALYST_REPORT_TOPICS,
+    FUTURE_INDUSTRIES,
+    analyze_mentions_and_3m_trend,
+    fetch_future_industry_revisions,
+    fetch_global_analyst_reports,
+    fetch_guru_youtube_briefings,
+)
 
-for _mname in ("experts_engine", "free_data_providers", "leading_indicators", "market_insights", "dividend_engine", "decision_engine", "quant_engine", "v22_research_terminal"):
+for _mname in ("experts_engine", "free_data_providers", "leading_indicators", "market_insights", "dividend_engine", "decision_engine", "quant_engine", "v22_research_terminal", "insights_feed_engine"):
     _mobj = sys.modules.get(_mname)
     _mfile = getattr(_mobj, "__file__", None) if _mobj is not None else None
     if _mobj is not None and _mfile and os.path.exists(_mfile) and getattr(_mobj, "__agy_loaded_mtime__", None) is None:
@@ -3535,6 +3544,412 @@ else:
 render_top50_dividend_board = render_top100_dividend_board
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_cached_guru_youtube(day_key: str, schema_v: str = "yt_v3") -> dict:
+    return fetch_guru_youtube_briefings(max_per_channel=3)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_cached_future_revisions(day_key: str, schema_v: str = "rev_v2") -> dict:
+    return fetch_future_industry_revisions()
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_cached_analyst_reports(day_key: str, topic: str) -> dict:
+    return fetch_global_analyst_reports(topic=None if topic == "전체" else topic)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_cached_mentions_summary(day_key: str, schema_v: str = "monthly_v3") -> dict:
+    yt_d = get_cached_guru_youtube(day_key, "yt_v3")
+    rep_d = get_cached_analyst_reports(day_key, "전체")
+    rev_d = get_cached_future_revisions(day_key, "rev_v2")
+    return analyze_mentions_and_3m_trend(
+        yt_d.get("items") or [],
+        rep_d.get("items") or [],
+        rev_df=rev_d.get("df"),
+    )
+
+
+def _render_future_and_youtube_hub_body(auto_load: bool = True, key_prefix: str = "fut"):
+    kst_now = datetime.now(timezone(timedelta(hours=9)))
+    today_key = kst_now.strftime("%Y-%m-%d")
+
+    hdr_l, hdr_r = st.columns([3.6, 1.2], vertical_alignment="center")
+    with hdr_l:
+        st.markdown("#### 투자 대가 유튜브 요약 · 해외 애널리스트 미래산업 Revision")
+        st.caption(
+            f"기준일 `{today_key} (KST)` · 매일 자동 갱신(1시간 주기) · "
+            "글로벌·국내 투자 대가 최신 유튜브, 8대 미래 산업 EPS/IB Revision, 월가 애널리스트 리포트를 한곳에서 조회합니다."
+        )
+    with hdr_r:
+        if st.button("오늘 최신 새로고침", key=f"{key_prefix}_refresh_all", width="stretch"):
+            get_cached_guru_youtube.clear()
+            get_cached_future_revisions.clear()
+            get_cached_analyst_reports.clear()
+            get_cached_mentions_summary.clear()
+
+    sub_view = _seg_choice(
+        "미래산업·유튜브 보기",
+        ["📊 월별 언급 비중 (3개월)", "📺 대가 유튜브 요약", "🚀 미래산업 8대 Revision", "🌍 해외 애널리스트 리포트"],
+        key=f"{key_prefix}_sub_view",
+    )
+
+    if sub_view == "📊 월별 언급 비중 (3개월)":
+        with st.spinner("최근 3개월 월별 언급 비중(%) 및 실제 실적(EPS)·과열 경보를 교차 검증하는 중..."):
+            ms_data = get_cached_mentions_summary(today_key, "monthly_v3")
+            if not ms_data.get("month_cols"):
+                get_cached_mentions_summary.clear()
+                ms_data = get_cached_mentions_summary(today_key, "monthly_v3")
+
+        ind_df = ms_data.get("industry_df")
+        ind_long = ms_data.get("industry_long_df")
+        stk_df = ms_data.get("stock_df")
+        m_labels = ms_data.get("month_labels") or ["M-2", "M-1", "M0"]
+        m_cols = ms_data.get("month_cols") or [f"{m} 비중" for m in m_labels]
+        m_counts = ms_data.get("month_doc_counts") or {}
+        m_cnt_str = " · ".join(f"{ml} {m_counts.get(ml, 0)}건" for ml in m_labels)
+
+        st.caption(
+            f"마지막 집계: `{ms_data.get('updated_kst', '-')}` · "
+            f"표본: 구글 뉴스 월별 상위 100건 + 유튜브 22개 채널 ({m_cnt_str} · 총 {ms_data.get('total_docs', 0)}건). "
+            "단순 언급량만으로 매수하지 말고 반드시 **`실적·과열 검증`**과 **`Fwd PER`**을 교차 확인하세요."
+        )
+
+        cur_m_col = m_cols[-1]
+        has_ind_cols = (ind_df is not None and not ind_df.empty and cur_m_col in ind_df.columns and "전월 대비" in ind_df.columns)
+        has_stk_cols = (stk_df is not None and not stk_df.empty and cur_m_col in stk_df.columns and "전월 대비" in stk_df.columns)
+        top_ind_name = str(ind_df.iloc[0]["산업군"]).split(" ", 1)[-1] if has_ind_cols else "-"
+        top_ind_pct = f"{m_labels[-1]} 비중 {ind_df.iloc[0][cur_m_col]:.1f}% (전월 대비 {ind_df.iloc[0]['전월 대비']:+.1f}%p)" if has_ind_cols else "-"
+        surge_row = ind_df.sort_values("전월 대비", ascending=False).iloc[0] if has_ind_cols else None
+        top_stk_name = str(stk_df.iloc[0]["종목"]) if has_stk_cols else "-"
+        top_stk_pct = f"{m_labels[-1]} 비중 {stk_df.iloc[0][cur_m_col]:.1f}% (전월 대비 {stk_df.iloc[0]['전월 대비']:+.1f}%p)" if has_stk_cols else "-"
+
+        with st.container(border=True):
+            if hasattr(st, "grid"):
+                with st.grid(4, min_column_width=136, gap="small"):
+                    st.metric("최근 3개월 분석량", f"총 {ms_data.get('total_docs', 0)}건", m_cnt_str, delta_color="off")
+                    st.metric(f"{m_labels[-1]} 최다 언급 산업", top_ind_name, top_ind_pct, delta_color="off")
+                    st.metric(
+                        "전월 대비 관심 급증 1위",
+                        str(surge_row["산업군"]).split(" ", 1)[-1] if surge_row is not None else "-",
+                        f"전월 대비 {surge_row['전월 대비']:+.1f}%p · 3개월 {surge_row['3개월 변화']:+.1f}%p" if surge_row is not None else "-",
+                        delta_color="off",
+                    )
+                    st.metric(f"{m_labels[-1]} 최다 언급 종목", top_stk_name, top_stk_pct, delta_color="off")
+            else:
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("3개월 분석량", f"{ms_data.get('total_docs', 0)}건")
+                m2.metric("최다 언급 산업", top_ind_name)
+                m3.metric("관심 급증 1위", str(surge_row["산업군"]) if surge_row is not None else "-")
+                m4.metric("최다 언급 종목", top_stk_name)
+
+        # 1) 산업군별 월별 언급 비중(%) 추이 (최근 3개월)
+        st.markdown(f"##### ① 산업군별 월별 언급 비중(%) 변화 ({m_labels[0]} → {m_labels[1]} → {m_labels[2]})")
+        if ind_df is not None and not ind_df.empty:
+            if ind_long is not None and not ind_long.empty:
+                top6_names = list(ind_df["산업군"].head(6))
+                line_df = ind_long[ind_long["산업군"].isin(top6_names)].copy()
+                c_trend = (
+                    alt.Chart(line_df)
+                    .mark_line(point=alt.OverlayMarkDef(size=70, filled=True), strokeWidth=2.4)
+                    .encode(
+                        x=alt.X("월:N", sort=m_labels, title=None, axis=alt.Axis(labelAngle=0)),
+                        y=alt.Y("언급 비중(%):Q", title="월별 언급 비중 (%)"),
+                        color=alt.Color("산업군:N", legend=alt.Legend(orient="top", title=None, columns=3)),
+                        tooltip=[
+                            alt.Tooltip("산업군:N", title="산업군"),
+                            alt.Tooltip("월:N", title="월"),
+                            alt.Tooltip("언급 비중(%):Q", title="언급 비중(%)", format=".1f"),
+                        ],
+                    )
+                    .properties(height=250)
+                )
+                st.altair_chart(c_trend, width="stretch")
+
+            ind_cfg = None
+            if hasattr(st, "column_config"):
+                cc = st.column_config
+                ind_cfg = {
+                    "산업군": cc.TextColumn("산업군", pinned=True, width=165),
+                    m_cols[0]: cc.NumberColumn(m_labels[0], format="%.1f%%", width=76),
+                    m_cols[1]: cc.NumberColumn(m_labels[1], format="%.1f%%", width=76),
+                    m_cols[2]: cc.NumberColumn(m_labels[2], format="%.1f%%", width=76),
+                    "전월 대비": cc.NumberColumn("전월 대비", format="%+.1f%%p", width=90),
+                    "3개월 변화": cc.NumberColumn("3개월 변화", format="%+.1f%%p", width=94),
+                    "관심 추세": cc.TextColumn("관심 추세", width=102),
+                    "실적·과열 검증": cc.TextColumn("실적·과열 검증", width=136),
+                    "EPS 상향 비중": cc.NumberColumn("EPS 상향", format="%.0f%%", width=86),
+                    "평균 Fwd PER": cc.NumberColumn("Fwd PER", format="%.1f배", width=84),
+                    "3개월 수익률": cc.NumberColumn("3개월 ETF", format="%+.1f%%", width=90),
+                    "52주 고점대비": cc.NumberColumn("고점 대비", format="%+.1f%%", width=88),
+                    "누적 언급": cc.NumberColumn("3개월 건수", format="%d건", width=84),
+                    "대표 ETF": cc.TextColumn("ETF", width=66),
+                }
+            _mobile_df(ind_df, pin_col="산업군", extra_config=ind_cfg)
+        else:
+            st.info("집계된 월별 산업군 데이터가 없습니다.")
+
+        _gap()
+
+        # 2) 최다 언급 종목 TOP · 월별 비중(%) 변화 (행 클릭 시 즉시 정밀 분석 이동)
+        st.markdown(f"##### ② 대가·애널리스트 최다 언급 종목 TOP · 월별 비중(%) ({m_labels[0]} → {m_labels[1]} → {m_labels[2]})")
+        if stk_df is not None and not stk_df.empty:
+            st.caption("원하는 종목의 행을 클릭하면 바로 해당 종목 정밀 분석으로 이동합니다.")
+            show_stk_cols = [
+                "종목", m_cols[0], m_cols[1], m_cols[2], "전월 대비", "3개월 변화",
+                "실적·과열 검증", "EPS 상향 비중", "Fwd PER", "3개월 주가", "52주 고점대비", "목표가 여력", "누적 언급", "산업",
+            ]
+            show_stk_cols = [c for c in show_stk_cols if c in stk_df.columns]
+            stk_cfg = None
+            if hasattr(st, "column_config"):
+                cc = st.column_config
+                stk_cfg = {
+                    "종목": cc.TextColumn("종목", pinned=True, width=178),
+                    m_cols[0]: cc.NumberColumn(m_labels[0], format="%.1f%%", width=76),
+                    m_cols[1]: cc.NumberColumn(m_labels[1], format="%.1f%%", width=76),
+                    m_cols[2]: cc.NumberColumn(m_labels[2], format="%.1f%%", width=76),
+                    "전월 대비": cc.NumberColumn("전월 대비", format="%+.1f%%p", width=90),
+                    "3개월 변화": cc.NumberColumn("3개월 변화", format="%+.1f%%p", width=94),
+                    "실적·과열 검증": cc.TextColumn("실적·과열 검증", width=136),
+                    "EPS 상향 비중": cc.NumberColumn("EPS 상향", format="%.0f%%", width=86),
+                    "Fwd PER": cc.NumberColumn("Fwd PER", format="%.1f배", width=84),
+                    "3개월 주가": cc.NumberColumn("3개월 주가", format="%+.1f%%", width=90),
+                    "52주 고점대비": cc.NumberColumn("고점 대비", format="%+.1f%%", width=88),
+                    "목표가 여력": cc.NumberColumn("목표가 여력", format="%+.1f%%", width=94),
+                    "누적 언급": cc.NumberColumn("3개월 건수", format="%d건", width=84),
+                    "산업": cc.TextColumn("산업", width=100),
+                }
+            stk_nonce_k = f"{key_prefix}_mention_stk_nonce"
+            stk_nonce = int(st.session_state.get(stk_nonce_k, 0))
+            stk_ev = None
+            try:
+                stk_ev = st.dataframe(
+                    stk_df[show_stk_cols],
+                    width="stretch",
+                    hide_index=True,
+                    key=f"{key_prefix}_mention_stk_df_{stk_nonce}",
+                    on_select="rerun",
+                    selection_mode="single-row",
+                    column_config=stk_cfg,
+                )
+            except TypeError:
+                _mobile_df(stk_df[show_stk_cols], pin_col="종목")
+
+            sel_srows = getattr(getattr(stk_ev, "selection", None), "rows", None) or []
+            if sel_srows:
+                s_idx = int(sel_srows[0])
+                if 0 <= s_idx < len(stk_df):
+                    p_srow = stk_df.iloc[s_idx]
+                    _on_pick_suggestion(str(p_srow["티커"]), str(p_srow["종목"]))
+                    st.session_state[stk_nonce_k] = stk_nonce + 1
+                    _rerun_full_app()
+        else:
+            st.info("집계된 월별 종목 언급 데이터가 없습니다.")
+
+    elif sub_view == "📺 대가 유튜브 요약":
+        with st.spinner("글로벌·국내 투자 대가 최신 유튜브 영상을 불러와 요약하는 중..."):
+            yt_data = get_cached_guru_youtube(today_key, "yt_v3")
+        items = yt_data.get("items") or []
+        st.caption(f"마지막 조회: `{yt_data.get('updated_kst', '-')}` · 수집 영상 **{len(items)}건** (유튜브 공식 RSS 실시간 연동)")
+
+        if not items:
+            st.warning("유튜브 피드를 일시적으로 불러오지 못했습니다. 우측 '오늘 최신 새로고침'을 눌러 다시 시도해 주세요.")
+            return
+
+        groups = ["전체"] + sorted({it["group"] for it in items})
+        themes = ["전체"] + sorted({it["theme"] for it in items})
+        f1, f2, f3 = st.columns([1.3, 1.3, 1.4])
+        with f1:
+            sel_grp = st.selectbox("채널 그룹", groups, key=f"{key_prefix}_yt_grp")
+        with f2:
+            sel_thm = st.selectbox("산업 · 주제", themes, key=f"{key_prefix}_yt_thm")
+        with f3:
+            yt_kw = st.text_input("키워드 검색", placeholder="예: AI, 엔비디아, 금리, 원전...", key=f"{key_prefix}_yt_kw")
+
+        filt = items
+        if sel_grp != "전체":
+            filt = [x for x in filt if x["group"] == sel_grp]
+        if sel_thm != "전체":
+            filt = [x for x in filt if x["theme"] == sel_thm]
+        if yt_kw.strip():
+            kl = yt_kw.strip().lower()
+            filt = [
+                x for x in filt
+                if kl in x["title_ko"].lower()
+                or kl in x["title_orig"].lower()
+                or kl in x["summary_ko"].lower()
+                or kl in x["channel"].lower()
+            ]
+
+        st.caption(f"필터 결과 **{len(filt)}건** (최신순 · 국내·해외 22개 공식 채널 + 윤지호·오건영 등 인물 출연 자동 수집)")
+        for idx_y, vid in enumerate(filt[:36]):
+            with st.container(border=True):
+                c_left, c_right = st.columns([3.7, 1.0], vertical_alignment="center")
+                with c_left:
+                    views_txt = f" · 조회 {vid['views']:,}회" if vid.get("views") else ""
+                    st.markdown(
+                        f"<div style='font-size:0.78rem; opacity:0.68; margin-bottom:2px;'>"
+                        f"<b>{html_lib.escape(vid['channel'])}</b> · `{html_lib.escape(vid['theme'])}` · "
+                        f"{html_lib.escape(vid['tone'])} · {html_lib.escape(str(vid.get('summary_badge') or '📝 설명 요약'))} · "
+                        f"{html_lib.escape(vid['rel_time'])} ({html_lib.escape(vid['published_kst'])}{views_txt})"
+                        f"</div>",
+                        unsafe_allow_html=True,
+                    )
+                    st.markdown(f"**{vid['title_ko']}**")
+                    if vid["lang"] == "en" and vid["title_orig"] != vid["title_ko"]:
+                        st.caption(vid["title_orig"])
+                    st.markdown(f"<div style='font-size:0.86rem; opacity:0.88; margin-top:4px;'>📝 {html_lib.escape(vid['summary_ko'])}</div>", unsafe_allow_html=True)
+                with c_right:
+                    st.link_button("▶ 유튜브 보기", vid["url"], width="stretch")
+
+    elif sub_view == "🚀 미래산업 8대 Revision":
+        with st.spinner("8대 미래 산업 ETF 모멘텀 및 해외 애널리스트 30일 균등가중 EPS/IB Revision·PER을 집계하는 중..."):
+            rev_data = get_cached_future_revisions(today_key, "rev_v2")
+        rev_df = rev_data.get("df")
+        st.caption(
+            f"마지막 조회: `{rev_data.get('updated_kst', '-')}` · "
+            "대형주 1개사 쏠림을 방지하기 위해 대장주 3개사의 **균등가중 EPS 상향 비중(%)**, **평균 Forward PER**, **52주 고점 대비 낙폭(%)**을 함께 검증합니다. (미제공 종목은 0이 아닌 빈칸 처리)"
+        )
+        if rev_df is None or rev_df.empty:
+            st.warning("미래 산업 Revision 데이터를 일시적으로 불러오지 못했습니다.")
+            return
+
+        up_col = "상향 비중(균등)" if "상향 비중(균등)" in rev_df.columns else "상향 비중"
+        up_dom_cnt = int((rev_df["Revision 판정"] == "🟢 상향 우세").sum())
+        valid_up = rev_df[rev_df[up_col].notna()] if up_col in rev_df.columns else pd.DataFrame()
+        best_rev_row = valid_up.sort_values(up_col, ascending=False).iloc[0] if not valid_up.empty else None
+        valid_1m = rev_df[rev_df["1개월 수익률"].notna()]
+        best_1m_row = valid_1m.sort_values("1개월 수익률", ascending=False).iloc[0] if not valid_1m.empty else None
+        avg_tp_up = float(rev_df["월가 목표가 여력"].dropna().mean()) if rev_df["월가 목표가 여력"].notna().any() else None
+
+        with st.container(border=True):
+            if hasattr(st, "grid"):
+                with st.grid(4, min_column_width=138, gap="small"):
+                    st.metric("컨센서스 상향 우세", f"{up_dom_cnt} / {len(rev_df)}개 산업", "대장주 균등가중 기준", delta_color="off")
+                    st.metric(
+                        "최강 Revision 산업",
+                        str(best_rev_row["미래 산업"]).split(" ", 1)[-1] if best_rev_row is not None else "-",
+                        f"균등 상향 비중 {best_rev_row[up_col]:.0f}%" if best_rev_row is not None else "-",
+                        delta_color="off",
+                    )
+                    st.metric(
+                        "1개월 수익률 1위",
+                        str(best_1m_row["미래 산업"]).split(" ", 1)[-1] if best_1m_row is not None else "-",
+                        f"{best_1m_row['1개월 수익률']:+.1f}% ({best_1m_row['대표 ETF']})" if best_1m_row is not None else "-",
+                        delta_color="off",
+                    )
+                    st.metric(
+                        "8대 산업 평균 목표가 여력",
+                        f"{avg_tp_up:+.1f}%" if avg_tp_up is not None else "-",
+                        "월가 애널리스트 평균",
+                        delta_color="off",
+                    )
+            else:
+                k1, k2, k3, k4 = st.columns(4)
+                k1.metric("상향 우세 산업", f"{up_dom_cnt}/{len(rev_df)}")
+                k2.metric("최강 Revision", str(best_rev_row["미래 산업"]) if best_rev_row is not None else "-")
+                k3.metric("1개월 1위", f"{best_1m_row['1개월 수익률']:+.1f}%" if best_1m_row is not None else "-")
+                k4.metric("평균 목표가 여력", f"{avg_tp_up:+.1f}%" if avg_tp_up is not None else "-")
+
+        show_rev_cols = [
+            "미래 산업", "Revision 판정", up_col, "평균 Fwd PER", "가격 부담", "52주 고점대비",
+            "1개월 수익률", "3개월 수익률", "EPS 상향(30일)", "EPS 하향(30일)", "확인 종목",
+            "월가 목표가 여력", "IB 상향/하향", "최근 IB 동향", "대표 ETF", "대장주", "핵심 투자 포인트",
+        ]
+        show_rev_cols = [c for c in show_rev_cols if c in rev_df.columns]
+        rev_cfg = None
+        if hasattr(st, "column_config"):
+            cc = st.column_config
+            rev_cfg = {
+                "미래 산업": cc.TextColumn("미래 산업", pinned=True, width=165),
+                "Revision 판정": cc.TextColumn("Revision 판정", width=115),
+                up_col: cc.NumberColumn("상향 비중(균등)", format="%.0f%%", width=104),
+                "평균 Fwd PER": cc.NumberColumn("평균 Fwd PER", format="%.1f배", width=98),
+                "가격 부담": cc.TextColumn("가격 부담", width=106),
+                "52주 고점대비": cc.NumberColumn("고점 대비", format="%+.1f%%", width=88),
+                "1개월 수익률": cc.NumberColumn("1개월", format="%+.1f%%", width=84),
+                "3개월 수익률": cc.NumberColumn("3개월", format="%+.1f%%", width=84),
+                "EPS 상향(30일)": cc.NumberColumn("EPS 상향", format="%d건", width=86),
+                "EPS 하향(30일)": cc.NumberColumn("EPS 하향", format="%d건", width=86),
+                "확인 종목": cc.TextColumn("확인 종목", width=82),
+                "월가 목표가 여력": cc.NumberColumn("목표가 여력", format="%+.1f%%", width=96),
+                "IB 상향/하향": cc.TextColumn("IB 변경", width=88),
+                "최근 IB 동향": cc.TextColumn("최근 IB 동향", width=165),
+                "대표 ETF": cc.TextColumn("ETF", width=66),
+                "대장주": cc.TextColumn("대장주", width=128),
+                "핵심 투자 포인트": cc.TextColumn("핵심 투자 포인트", width=260),
+            }
+        _mobile_df(rev_df[show_rev_cols], pin_col="미래 산업", extra_config=rev_cfg)
+
+        st.markdown("###### 미래 산업 대장주 클릭해서 바로 정밀 분석하기")
+        all_leaders = []
+        for ind in FUTURE_INDUSTRIES:
+            sec_short = ind["sector"].split(" ", 1)[-1].split("·")[0].strip()
+            for ltk in ind["leaders"]:
+                all_leaders.append((ltk, f"{ltk} ({sec_short})"))
+        if hasattr(st, "grid"):
+            with st.grid(4, min_column_width=132, gap="xsmall"):
+                for ltk, llbl in all_leaders:
+                    st.button(
+                        llbl,
+                        key=f"{key_prefix}_pick_leader_{ltk}",
+                        on_click=_on_pick_suggestion,
+                        args=(ltk, ltk),
+                        width="stretch",
+                    )
+        else:
+            lcols = st.columns(4)
+            for idx_l, (ltk, llbl) in enumerate(all_leaders):
+                lcols[idx_l % 4].button(
+                    llbl,
+                    key=f"{key_prefix}_pick_leader_{ltk}",
+                    on_click=_on_pick_suggestion,
+                    args=(ltk, ltk),
+                    width="stretch",
+                )
+
+    else:
+        topic_opts = ["전체"] + list(ANALYST_REPORT_TOPICS.keys())
+        r1, r2 = st.columns([2.2, 1.3])
+        with r1:
+            sel_topic = st.selectbox("미래 산업 · 월가 주제", topic_opts, key=f"{key_prefix}_rep_topic")
+        with r2:
+            sel_tone = st.selectbox("시그널 필터", ["전체", "🟢 강세·상향", "🔴 주의·하향", "⚪ 중립·전망"], key=f"{key_prefix}_rep_tone")
+
+        with st.spinner("골드만삭스·모건스탠리·JP모건 등 해외 애널리스트 최신 리포트·전망을 불러오는 중..."):
+            rep_data = get_cached_analyst_reports(today_key, sel_topic)
+        rep_items = rep_data.get("items") or []
+        if sel_tone != "전체":
+            rep_items = [x for x in rep_items if x["tone"] == sel_tone]
+
+        st.caption(f"마지막 조회: `{rep_data.get('updated_kst', '-')}` · 수집 리포트·뉴스 **{len(rep_items)}건** (자동 한글 번역)")
+        if not rep_items:
+            st.info("선택한 조건에 해당하는 최신 리포트가 없습니다. 필터를 '전체'로 바꿔 확인해 보세요.")
+        for rep in rep_items[:24]:
+            with st.container(border=True):
+                rc_l, rc_r = st.columns([3.7, 1.0], vertical_alignment="center")
+                with rc_l:
+                    st.markdown(
+                        f"<div style='font-size:0.78rem; opacity:0.68; margin-bottom:2px;'>"
+                        f"<b>{html_lib.escape(rep['source'])}</b> · `{html_lib.escape(rep['topic'])}` · "
+                        f"{html_lib.escape(rep['tone'])} · {html_lib.escape(rep['rel_time'])} ({html_lib.escape(rep['published_kst'])})"
+                        f"</div>",
+                        unsafe_allow_html=True,
+                    )
+                    st.markdown(f"**{rep['title_ko']}**")
+                    if rep["title_orig"] != rep["title_ko"]:
+                        st.caption(rep["title_orig"])
+                with rc_r:
+                    st.link_button("원문 보기", rep["url"], width="stretch")
+
+
+if hasattr(st, "fragment"):
+    render_future_and_youtube_hub = st.fragment(_render_future_and_youtube_hub_body)
+else:
+    render_future_and_youtube_hub = _render_future_and_youtube_hub_body
+
+
 def make_5y_defense_chart(eq_df: pd.DataFrame, period_label: str):
     if eq_df is None or eq_df.empty:
         return None
@@ -4341,17 +4756,18 @@ if ticker:
             "배당",
             "배당 TOP 100·50",
             "기관 리서치 (v2.2)",
+            "미래산업 · 유튜브",
         ]
         _tabs_lazy_ok = False
         try:
-            tab_backtest, tab_value, tab_experts, tab_dividend, tab_div_top100, tab_v22 = st.tabs(
+            tab_backtest, tab_value, tab_experts, tab_dividend, tab_div_top100, tab_v22, tab_future = st.tabs(
                 _tab_labels,
                 key="main_analysis_tabs",
                 on_change="rerun",
             )
             _tabs_lazy_ok = True
         except TypeError:
-            tab_backtest, tab_value, tab_experts, tab_dividend, tab_div_top100, tab_v22 = st.tabs(_tab_labels)
+            tab_backtest, tab_value, tab_experts, tab_dividend, tab_div_top100, tab_v22, tab_future = st.tabs(_tab_labels)
 
         with tab_value:
             _val_view = _seg_choice("가치·재무 보기", ["적정주가 · 타이밍", "실적 추이 · 3년 전망", "기업 정보 · 목표주가"], key="val_sub_view")
@@ -5604,6 +6020,15 @@ if ticker:
                     _render_v22_section()
             else:
                 st.caption("이 탭을 클릭하면 v2.2 기관 투자자용 기업 분석 리서치 터미널이 표시됩니다.")
+
+        # ═════════════════════════════════════════════════════════════════════
+        # [탭 7] 투자 대가 최신 유튜브 요약 · 해외 애널리스트 미래산업 Revision
+        # ═════════════════════════════════════════════════════════════════════
+        with tab_future:
+            if (not _tabs_lazy_ok) or getattr(tab_future, "open", False):
+                render_future_and_youtube_hub(auto_load=True, key_prefix="stock_fut")
+            else:
+                st.caption("이 탭을 클릭하면 오늘자 투자 대가 유튜브 요약과 해외 애널리스트 미래산업 Revision이 표시됩니다.")
 else:
     with st.container(border=True):
         st.markdown("#### 종목을 검색해 분석을 시작하세요")
@@ -5642,4 +6067,22 @@ else:
                 )
 
     _gap()
-    render_top100_dividend_board(auto_load=True)
+    _home_lazy_ok = False
+    try:
+        home_tab_div, home_tab_fut = st.tabs(
+            ["배당 TOP 100·50", "미래산업 · 유튜브"],
+            key="home_landing_tabs",
+            on_change="rerun",
+        )
+        _home_lazy_ok = True
+    except TypeError:
+        home_tab_div, home_tab_fut = st.tabs(["배당 TOP 100·50", "미래산업 · 유튜브"])
+
+    with home_tab_div:
+        if (not _home_lazy_ok) or getattr(home_tab_div, "open", False):
+            render_top100_dividend_board(auto_load=True)
+    with home_tab_fut:
+        if (not _home_lazy_ok) or getattr(home_tab_fut, "open", False):
+            render_future_and_youtube_hub(auto_load=True, key_prefix="home_fut")
+        else:
+            st.caption("이 탭을 클릭하면 오늘자 투자 대가 유튜브 요약과 해외 애널리스트 미래산업 Revision이 표시됩니다.")
