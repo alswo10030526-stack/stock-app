@@ -3550,7 +3550,7 @@ def get_cached_guru_youtube(day_key: str, schema_v: str = "yt_v3") -> dict:
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def get_cached_future_revisions(day_key: str, schema_v: str = "rev_v2") -> dict:
+def get_cached_future_revisions(day_key: str, schema_v: str = "rev_v5") -> dict:
     return fetch_future_industry_revisions()
 
 
@@ -3560,14 +3560,15 @@ def get_cached_analyst_reports(day_key: str, topic: str) -> dict:
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def get_cached_mentions_summary(day_key: str, schema_v: str = "monthly_v3") -> dict:
+def get_cached_mentions_summary(day_key: str, schema_v: str = "monthly_v6") -> dict:
     yt_d = get_cached_guru_youtube(day_key, "yt_v3")
     rep_d = get_cached_analyst_reports(day_key, "전체")
-    rev_d = get_cached_future_revisions(day_key, "rev_v2")
+    rev_d = get_cached_future_revisions(day_key, "rev_v5")
     return analyze_mentions_and_3m_trend(
         yt_d.get("items") or [],
         rep_d.get("items") or [],
         rev_df=rev_d.get("df"),
+        n_months=6,
     )
 
 
@@ -3591,68 +3592,186 @@ def _render_future_and_youtube_hub_body(auto_load: bool = True, key_prefix: str 
 
     sub_view = _seg_choice(
         "미래산업·유튜브 보기",
-        ["📊 월별 언급 비중 (3개월)", "📺 대가 유튜브 요약", "🚀 미래산업 8대 Revision", "🌍 해외 애널리스트 리포트"],
+        ["🔮 6개월 선행 예측 · 추이", "📺 대가 유튜브 요약", "🚀 미래산업 8대 Revision", "🌍 해외 애널리스트 리포트"],
         key=f"{key_prefix}_sub_view",
     )
 
-    if sub_view == "📊 월별 언급 비중 (3개월)":
-        with st.spinner("최근 3개월 월별 언급 비중(%) 및 실제 실적(EPS)·과열 경보를 교차 검증하는 중..."):
-            ms_data = get_cached_mentions_summary(today_key, "monthly_v3")
-            if not ms_data.get("month_cols"):
+    if sub_view == "🔮 6개월 선행 예측 · 추이":
+        with st.spinner("향후 6~12개월 미래 산업 선행 예측(실적+유튜브+리포트 5축 통합) 및 최근 6개월 추이를 분석하는 중..."):
+            rev_pack = get_cached_future_revisions(today_key, "rev_v5")
+            ms_data = get_cached_mentions_summary(today_key, "monthly_v6")
+            if not ms_data.get("month_cols") or len(ms_data.get("month_cols") or []) < 6:
                 get_cached_mentions_summary.clear()
-                ms_data = get_cached_mentions_summary(today_key, "monthly_v3")
+                ms_data = get_cached_mentions_summary(today_key, "monthly_v6")
 
+        # 거시경제(금리·VIX) 선행 환경 1줄 가이드 연동
+        _m_cur = get_cached_macro_weather()
+        _us10y = _m_cur.get("us10y")
+        _vix = _m_cur.get("vix")
+        _eq_w = _m_cur.get("macro_equity_weight", 75)
+        if _vix is not None and _vix >= 25.0:
+            st.warning(f"⚡ 거시 선행 가이드 (VIX {_vix:.1f} 고변동성 · 권장 주식비중 {_eq_w}%): 선행 점수가 높은 산업도 1회 몰빵 금지, 3~4회 분할 진입을 권장합니다.")
+        elif _us10y is not None and _us10y >= 4.5:
+            st.info(f"🏦 거시 선행 가이드 (미국 10년물 금리 {_us10y:.2f}% 고금리 · 권장 주식비중 {_eq_w}%): 고PER 성장 산업보다 실적·현금흐름이 탄탄한 AI·전력·방산 중심 선별 분할이 유리합니다.")
+        else:
+            _rate_s = f"미국 10년물 금리 {_us10y:.2f}%" if _us10y is not None else "금리 안정"
+            _vix_s = f"VIX {_vix:.1f}" if _vix is not None else "변동성 보통"
+            st.info(f"🌐 거시 선행 가이드 ({_rate_s} · {_vix_s} · 권장 주식비중 {_eq_w}%): 선행 예측 상위(60점↑) 및 눌림목 선행 산업 중심 분할 비중 확대에 우호적인 환경입니다.")
+
+        rev_df_top = ms_data.get("integrated_rev_df")
+        if rev_df_top is None or rev_df_top.empty:
+            rev_df_top = rev_pack.get("df")
         ind_df = ms_data.get("industry_df")
         ind_long = ms_data.get("industry_long_df")
         stk_df = ms_data.get("stock_df")
-        m_labels = ms_data.get("month_labels") or ["M-2", "M-1", "M0"]
+        m_labels = ms_data.get("month_labels") or ["M-5", "M-4", "M-3", "M-2", "M-1", "M0"]
         m_cols = ms_data.get("month_cols") or [f"{m} 비중" for m in m_labels]
         m_counts = ms_data.get("month_doc_counts") or {}
         m_cnt_str = " · ".join(f"{ml} {m_counts.get(ml, 0)}건" for ml in m_labels)
 
         st.caption(
             f"마지막 집계: `{ms_data.get('updated_kst', '-')}` · "
-            f"표본: 구글 뉴스 월별 상위 100건 + 유튜브 22개 채널 ({m_cnt_str} · 총 {ms_data.get('total_docs', 0)}건). "
-            "단순 언급량만으로 매수하지 말고 반드시 **`실적·과열 검증`**과 **`Fwd PER`**을 교차 확인하세요."
+            "**통합 선행 예측(100점)** = 향후 12M 컨센서스 성장(25) + 30일 균등 EPS Revision·IB 상향(25) + "
+            "월가 목표가·PER 안전마진(20) + 6M S&P500 상대강도(15) + **대가 유튜브·해외 리포트 6M 가속·톤(15, 실적 하향 시 과열 자동 감점)**"
         )
 
+        # ── 상단 4대 선행 예측 요약 KPI ──────────────────────────────────────
+        lead1_row = rev_df_top.iloc[0] if (rev_df_top is not None and not rev_df_top.empty and "선행 예측 점수" in rev_df_top.columns) else None
         cur_m_col = m_cols[-1]
-        has_ind_cols = (ind_df is not None and not ind_df.empty and cur_m_col in ind_df.columns and "전월 대비" in ind_df.columns)
-        has_stk_cols = (stk_df is not None and not stk_df.empty and cur_m_col in stk_df.columns and "전월 대비" in stk_df.columns)
-        top_ind_name = str(ind_df.iloc[0]["산업군"]).split(" ", 1)[-1] if has_ind_cols else "-"
-        top_ind_pct = f"{m_labels[-1]} 비중 {ind_df.iloc[0][cur_m_col]:.1f}% (전월 대비 {ind_df.iloc[0]['전월 대비']:+.1f}%p)" if has_ind_cols else "-"
-        surge_row = ind_df.sort_values("전월 대비", ascending=False).iloc[0] if has_ind_cols else None
+        has_ind_cols = (ind_df is not None and not ind_df.empty and cur_m_col in ind_df.columns and "6개월 가속도" in ind_df.columns)
+        has_stk_cols = (stk_df is not None and not stk_df.empty and cur_m_col in stk_df.columns and "6개월 가속도" in stk_df.columns)
+        accel_row = ind_df.sort_values("6개월 가속도", ascending=False).iloc[0] if has_ind_cols else None
         top_stk_name = str(stk_df.iloc[0]["종목"]) if has_stk_cols else "-"
-        top_stk_pct = f"{m_labels[-1]} 비중 {stk_df.iloc[0][cur_m_col]:.1f}% (전월 대비 {stk_df.iloc[0]['전월 대비']:+.1f}%p)" if has_stk_cols else "-"
+        top_stk_pct = f"{m_labels[-1]} {stk_df.iloc[0][cur_m_col]:.1f}% (가속 {stk_df.iloc[0]['6개월 가속도']:+.1f}%p)" if has_stk_cols else "-"
 
         with st.container(border=True):
             if hasattr(st, "grid"):
                 with st.grid(4, min_column_width=136, gap="small"):
-                    st.metric("최근 3개월 분석량", f"총 {ms_data.get('total_docs', 0)}건", m_cnt_str, delta_color="off")
-                    st.metric(f"{m_labels[-1]} 최다 언급 산업", top_ind_name, top_ind_pct, delta_color="off")
                     st.metric(
-                        "전월 대비 관심 급증 1위",
-                        str(surge_row["산업군"]).split(" ", 1)[-1] if surge_row is not None else "-",
-                        f"전월 대비 {surge_row['전월 대비']:+.1f}%p · 3개월 {surge_row['3개월 변화']:+.1f}%p" if surge_row is not None else "-",
+                        "향후 6~12개월 선행 1위",
+                        str(lead1_row["미래 산업"]).split(" ", 1)[-1] if lead1_row is not None else "-",
+                        f"{lead1_row['선행 예측 점수']:.1f}점 · {lead1_row['향후 6~12개월 전망']}" if lead1_row is not None else "-",
+                        delta_color="off",
+                    )
+                    st.metric(
+                        "6개월 관심 가속 1위",
+                        str(accel_row["산업군"]).split(" ", 1)[-1] if accel_row is not None else "-",
+                        f"후반3M vs 전반3M {accel_row['6개월 가속도']:+.1f}%p" if accel_row is not None else "-",
                         delta_color="off",
                     )
                     st.metric(f"{m_labels[-1]} 최다 언급 종목", top_stk_name, top_stk_pct, delta_color="off")
+                    st.metric("최근 6개월 분석 표본", f"총 {ms_data.get('total_docs', 0)}건", f"{m_labels[0]}~{m_labels[-1]} 월별 집계", delta_color="off")
             else:
                 m1, m2, m3, m4 = st.columns(4)
-                m1.metric("3개월 분석량", f"{ms_data.get('total_docs', 0)}건")
-                m2.metric("최다 언급 산업", top_ind_name)
-                m3.metric("관심 급증 1위", str(surge_row["산업군"]) if surge_row is not None else "-")
-                m4.metric("최다 언급 종목", top_stk_name)
+                m1.metric("선행 1위 산업", str(lead1_row["미래 산업"]) if lead1_row is not None else "-")
+                m2.metric("관심 가속 1위", str(accel_row["산업군"]) if accel_row is not None else "-")
+                m3.metric("최다 언급 종목", top_stk_name)
+                m4.metric("6개월 표본", f"{ms_data.get('total_docs', 0)}건")
 
-        # 1) 산업군별 월별 언급 비중(%) 추이 (최근 3개월)
-        st.markdown(f"##### ① 산업군별 월별 언급 비중(%) 변화 ({m_labels[0]} → {m_labels[1]} → {m_labels[2]})")
+        # ── ① 향후 6~12개월 미래 산업 선행 예측 랭킹 ───────────────────────────
+        st.markdown("##### ① 향후 6~12개월 미래 산업 선행 예측 (실적·Revision·밸류·상대강도 + 유튜브·리포트 5축 통합)")
+        if rev_df_top is not None and not rev_df_top.empty and "선행 예측 점수" in rev_df_top.columns:
+            p_chart_df = rev_df_top.copy()
+            p_chart_df["라벨"] = p_chart_df.apply(
+                lambda r: f"{r['선행 예측 점수']:.1f}점 · {str(r['선행 국면'])}"
+                + (f" (EPS {r['향후 EPS 성장']:+.0f}%)" if pd.notna(r.get("향후 EPS 성장")) else ""),
+                axis=1,
+            )
+            p_bars = (
+                alt.Chart(p_chart_df)
+                .mark_bar(cornerRadiusEnd=6, height=22)
+                .encode(
+                    y=alt.Y("미래 산업:N", sort="-x", title=None, axis=alt.Axis(labelLimit=160)),
+                    x=alt.X("선행 예측 점수:Q", title="향후 6~12개월 선행 예측 점수 (100점)", scale=alt.Scale(domain=[0, 128])),
+                    color=alt.Color(
+                        "향후 6~12개월 전망:N",
+                        scale=alt.Scale(
+                            domain=["🚀 강력 선행 주도", "🟢 유망 선행", "🟡 선별·중립", "🔴 둔화·경계"],
+                            range=["#3182F6", "#00B894", "#F59F00", "#F04452"],
+                        ),
+                        legend=alt.Legend(orient="top", title=None),
+                    ),
+                    tooltip=[
+                        alt.Tooltip("미래 산업:N", title="미래 산업"),
+                        alt.Tooltip("선행 예측 점수:Q", title="선행 점수", format=".1f"),
+                        alt.Tooltip("향후 6~12개월 전망:N", title="전망 등급"),
+                        alt.Tooltip("선행 국면:N", title="선행 국면"),
+                        alt.Tooltip("향후 EPS 성장:Q", title="향후 12M EPS 성장(%)", format="+.1f"),
+                        alt.Tooltip("향후 매출 성장:Q", title="향후 12M 매출 성장(%)", format="+.1f"),
+                        alt.Tooltip("월가 목표가 여력:Q", title="월가 목표가 여력(%)", format="+.1f"),
+                    ],
+                )
+            )
+            p_txt = (
+                alt.Chart(p_chart_df)
+                .mark_text(align="left", dx=6, fontSize=11.5, fontWeight=600)
+                .encode(
+                    y=alt.Y("미래 산업:N", sort="-x"),
+                    x=alt.X("선행 예측 점수:Q"),
+                    text="라벨:N",
+                )
+            )
+            st.altair_chart((p_bars + p_txt).properties(height=max(240, len(p_chart_df) * 34)), width="stretch")
+
+            # 상위 3개 선행 산업 세부 점수 분해 · 핵심 리스크 · 국내 수혜주 투명 카드
+            top3_pred = rev_df_top.head(3)
+            if hasattr(st, "grid") and len(top3_pred) > 0:
+                with st.grid(3, min_column_width=240, gap="small"):
+                    for idx_p, prow in top3_pred.iterrows():
+                        with st.container(border=True):
+                            st.markdown(f"**{idx_p + 1}위 · {prow['미래 산업']}** &nbsp; `{prow['선행 예측 점수']:.1f}점`")
+                            st.caption(f"{prow.get('점수 분해', '-')}")
+                            st.markdown(f"<div style='font-size:0.83rem; margin:4px 0;'>⚠️ <b>주의 리스크:</b> {html_lib.escape(str(prow.get('핵심 리스크', '-')))}</div>", unsafe_allow_html=True)
+                            st.caption(f"🇺🇸 {prow.get('대장주', '-')}  |  🇰🇷 {prow.get('국내 수혜주', '-')}")
+
+            pred_cols = [
+                "미래 산업", "선행 예측 점수", "향후 6~12개월 전망", "선행 국면", "점수 분해", "유튜브·리포트 신호",
+                "향후 EPS 성장", "향후 매출 성장", "상향 비중(균등)", "월가 목표가 여력",
+                "평균 Fwd PER", "52주 고점대비", "6개월 수익률", "S&P대비 6M RS", "대장주", "국내 수혜주", "핵심 리스크",
+            ]
+            pred_cols = [c for c in pred_cols if c in rev_df_top.columns]
+            pred_cfg = None
+            if hasattr(st, "column_config"):
+                cc = st.column_config
+                pred_cfg = {
+                    "미래 산업": cc.TextColumn("미래 산업", pinned=True, width=162),
+                    "선행 예측 점수": cc.ProgressColumn("선행 점수", format="%.1f점", min_value=0, max_value=100, width=116),
+                    "향후 6~12개월 전망": cc.TextColumn("6~12M 전망", width=124),
+                    "선행 국면": cc.TextColumn("선행 국면", width=132),
+                    "점수 분해": cc.TextColumn("5축 세부 점수", width=310),
+                    "유튜브·리포트 신호": cc.TextColumn("유튜브·리포트 신호", width=185),
+                    "향후 EPS 성장": cc.NumberColumn("예상 EPS성장", format="%+.1f%%", width=98),
+                    "향후 매출 성장": cc.NumberColumn("예상 매출성장", format="%+.1f%%", width=98),
+                    "상향 비중(균등)": cc.NumberColumn("EPS 상향", format="%.0f%%", width=84),
+                    "월가 목표가 여력": cc.NumberColumn("목표가 여력", format="%+.1f%%", width=92),
+                    "평균 Fwd PER": cc.NumberColumn("Fwd PER", format="%.1f배", width=82),
+                    "52주 고점대비": cc.NumberColumn("고점 대비", format="%+.1f%%", width=86),
+                    "6개월 수익률": cc.NumberColumn("6개월 ETF", format="%+.1f%%", width=88),
+                    "S&P대비 6M RS": cc.NumberColumn("S&P대비 RS", format="%+.1f%%p", width=92),
+                    "대장주": cc.TextColumn("미국 대장주", width=120),
+                    "국내 수혜주": cc.TextColumn("국내 수혜주", width=185),
+                    "핵심 리스크": cc.TextColumn("핵심 주의 리스크", width=250),
+                }
+            _mobile_df(rev_df_top[pred_cols], pin_col="미래 산업", extra_config=pred_cfg)
+        else:
+            st.info("선행 예측 데이터를 일시적으로 불러오지 못했습니다.")
+
+        _gap()
+
+        # ── ② 산업군별 최근 6개월 월별 언급 비중(%) 선행 추이 ───────────────────
+        st.markdown(f"##### ② 산업군별 최근 6개월 월별 언급 비중(%) 선행 추이 ({m_labels[0]} → {m_labels[-1]})")
+        early_note = ms_data.get("early_month_note") or ""
+        st.caption(
+            f"6개월 월별 표본: {m_cnt_str} · `6개월 가속도` = 후반 3개월 평균 − 전반 3개월 평균"
+            + (f"  \n{early_note}" if early_note else "")
+        )
         if ind_df is not None and not ind_df.empty:
             if ind_long is not None and not ind_long.empty:
                 top6_names = list(ind_df["산업군"].head(6))
                 line_df = ind_long[ind_long["산업군"].isin(top6_names)].copy()
                 c_trend = (
                     alt.Chart(line_df)
-                    .mark_line(point=alt.OverlayMarkDef(size=70, filled=True), strokeWidth=2.4)
+                    .mark_line(point=alt.OverlayMarkDef(size=65, filled=True), strokeWidth=2.3)
                     .encode(
                         x=alt.X("월:N", sort=m_labels, title=None, axis=alt.Axis(labelAngle=0)),
                         y=alt.Y("언급 비중(%):Q", title="월별 언급 비중 (%)"),
@@ -3663,63 +3782,65 @@ def _render_future_and_youtube_hub_body(auto_load: bool = True, key_prefix: str 
                             alt.Tooltip("언급 비중(%):Q", title="언급 비중(%)", format=".1f"),
                         ],
                     )
-                    .properties(height=250)
+                    .properties(height=255)
                 )
                 st.altair_chart(c_trend, width="stretch")
 
             ind_cfg = None
             if hasattr(st, "column_config"):
                 cc = st.column_config
-                ind_cfg = {
-                    "산업군": cc.TextColumn("산업군", pinned=True, width=165),
-                    m_cols[0]: cc.NumberColumn(m_labels[0], format="%.1f%%", width=76),
-                    m_cols[1]: cc.NumberColumn(m_labels[1], format="%.1f%%", width=76),
-                    m_cols[2]: cc.NumberColumn(m_labels[2], format="%.1f%%", width=76),
-                    "전월 대비": cc.NumberColumn("전월 대비", format="%+.1f%%p", width=90),
-                    "3개월 변화": cc.NumberColumn("3개월 변화", format="%+.1f%%p", width=94),
-                    "관심 추세": cc.TextColumn("관심 추세", width=102),
-                    "실적·과열 검증": cc.TextColumn("실적·과열 검증", width=136),
-                    "EPS 상향 비중": cc.NumberColumn("EPS 상향", format="%.0f%%", width=86),
-                    "평균 Fwd PER": cc.NumberColumn("Fwd PER", format="%.1f배", width=84),
-                    "3개월 수익률": cc.NumberColumn("3개월 ETF", format="%+.1f%%", width=90),
-                    "52주 고점대비": cc.NumberColumn("고점 대비", format="%+.1f%%", width=88),
-                    "누적 언급": cc.NumberColumn("3개월 건수", format="%d건", width=84),
-                    "대표 ETF": cc.TextColumn("ETF", width=66),
-                }
+                ind_cfg = {"산업군": cc.TextColumn("산업군", pinned=True, width=162)}
+                for mc, ml in zip(m_cols, m_labels):
+                    ind_cfg[mc] = cc.NumberColumn(ml, format="%.1f%%", width=68)
+                ind_cfg.update({
+                    "6개월 가속도": cc.NumberColumn("6M 가속도", format="%+.1f%%p", width=90),
+                    "전월 대비": cc.NumberColumn("전월 대비", format="%+.1f%%p", width=86),
+                    "선행 예측": cc.NumberColumn("선행 점수", format="%.1f점", width=84),
+                    "향후 6~12M 전망": cc.TextColumn("6~12M 전망", width=118),
+                    "실적·과열 검증": cc.TextColumn("실적·과열 검증", width=132),
+                    "관심 추세": cc.TextColumn("관심 추세", width=98),
+                    "EPS 상향 비중": cc.NumberColumn("EPS 상향", format="%.0f%%", width=82),
+                    "향후 EPS 성장": cc.NumberColumn("예상 EPS성장", format="%+.1f%%", width=96),
+                    "평균 Fwd PER": cc.NumberColumn("Fwd PER", format="%.1f배", width=82),
+                    "52주 고점대비": cc.NumberColumn("고점 대비", format="%+.1f%%", width=86),
+                    "누적 언급": cc.NumberColumn("6M 건수", format="%d건", width=80),
+                    "대표 ETF": cc.TextColumn("ETF", width=64),
+                })
             _mobile_df(ind_df, pin_col="산업군", extra_config=ind_cfg)
         else:
-            st.info("집계된 월별 산업군 데이터가 없습니다.")
+            st.info("집계된 6개월 월별 산업군 데이터가 없습니다.")
 
         _gap()
 
-        # 2) 최다 언급 종목 TOP · 월별 비중(%) 변화 (행 클릭 시 즉시 정밀 분석 이동)
-        st.markdown(f"##### ② 대가·애널리스트 최다 언급 종목 TOP · 월별 비중(%) ({m_labels[0]} → {m_labels[1]} → {m_labels[2]})")
+        # ── ③ 최다 언급 종목 TOP · 6개월 월별 비중(%) (행 클릭 → 정밀 분석) ────
+        st.markdown(f"##### ③ 대가·애널리스트 최다 언급 종목 TOP · 최근 6개월 월별 비중(%) ({m_labels[0]} → {m_labels[-1]})")
         if stk_df is not None and not stk_df.empty:
             st.caption("원하는 종목의 행을 클릭하면 바로 해당 종목 정밀 분석으로 이동합니다.")
-            show_stk_cols = [
-                "종목", m_cols[0], m_cols[1], m_cols[2], "전월 대비", "3개월 변화",
-                "실적·과열 검증", "EPS 상향 비중", "Fwd PER", "3개월 주가", "52주 고점대비", "목표가 여력", "누적 언급", "산업",
-            ]
+            show_stk_cols = (
+                ["종목"] + m_cols + [
+                    "6개월 가속도", "전월 대비", "실적·과열 검증", "EPS 상향 비중",
+                    "Fwd PER", "3개월 주가", "52주 고점대비", "목표가 여력", "누적 언급", "산업",
+                ]
+            )
             show_stk_cols = [c for c in show_stk_cols if c in stk_df.columns]
             stk_cfg = None
             if hasattr(st, "column_config"):
                 cc = st.column_config
-                stk_cfg = {
-                    "종목": cc.TextColumn("종목", pinned=True, width=178),
-                    m_cols[0]: cc.NumberColumn(m_labels[0], format="%.1f%%", width=76),
-                    m_cols[1]: cc.NumberColumn(m_labels[1], format="%.1f%%", width=76),
-                    m_cols[2]: cc.NumberColumn(m_labels[2], format="%.1f%%", width=76),
-                    "전월 대비": cc.NumberColumn("전월 대비", format="%+.1f%%p", width=90),
-                    "3개월 변화": cc.NumberColumn("3개월 변화", format="%+.1f%%p", width=94),
-                    "실적·과열 검증": cc.TextColumn("실적·과열 검증", width=136),
-                    "EPS 상향 비중": cc.NumberColumn("EPS 상향", format="%.0f%%", width=86),
-                    "Fwd PER": cc.NumberColumn("Fwd PER", format="%.1f배", width=84),
-                    "3개월 주가": cc.NumberColumn("3개월 주가", format="%+.1f%%", width=90),
-                    "52주 고점대비": cc.NumberColumn("고점 대비", format="%+.1f%%", width=88),
-                    "목표가 여력": cc.NumberColumn("목표가 여력", format="%+.1f%%", width=94),
-                    "누적 언급": cc.NumberColumn("3개월 건수", format="%d건", width=84),
-                    "산업": cc.TextColumn("산업", width=100),
-                }
+                stk_cfg = {"종목": cc.TextColumn("종목", pinned=True, width=174)}
+                for mc, ml in zip(m_cols, m_labels):
+                    stk_cfg[mc] = cc.NumberColumn(ml, format="%.1f%%", width=68)
+                stk_cfg.update({
+                    "6개월 가속도": cc.NumberColumn("6M 가속도", format="%+.1f%%p", width=90),
+                    "전월 대비": cc.NumberColumn("전월 대비", format="%+.1f%%p", width=86),
+                    "실적·과열 검증": cc.TextColumn("실적·과열 검증", width=132),
+                    "EPS 상향 비중": cc.NumberColumn("EPS 상향", format="%.0f%%", width=82),
+                    "Fwd PER": cc.NumberColumn("Fwd PER", format="%.1f배", width=82),
+                    "3개월 주가": cc.NumberColumn("3개월 주가", format="%+.1f%%", width=88),
+                    "52주 고점대비": cc.NumberColumn("고점 대비", format="%+.1f%%", width=86),
+                    "목표가 여력": cc.NumberColumn("목표가 여력", format="%+.1f%%", width=92),
+                    "누적 언급": cc.NumberColumn("6M 건수", format="%d건", width=80),
+                    "산업": cc.TextColumn("산업", width=96),
+                })
             stk_nonce_k = f"{key_prefix}_mention_stk_nonce"
             stk_nonce = int(st.session_state.get(stk_nonce_k, 0))
             stk_ev = None
@@ -3805,7 +3926,7 @@ def _render_future_and_youtube_hub_body(auto_load: bool = True, key_prefix: str 
 
     elif sub_view == "🚀 미래산업 8대 Revision":
         with st.spinner("8대 미래 산업 ETF 모멘텀 및 해외 애널리스트 30일 균등가중 EPS/IB Revision·PER을 집계하는 중..."):
-            rev_data = get_cached_future_revisions(today_key, "rev_v2")
+            rev_data = get_cached_future_revisions(today_key, "rev_v5")
         rev_df = rev_data.get("df")
         st.caption(
             f"마지막 조회: `{rev_data.get('updated_kst', '-')}` · "
@@ -3882,30 +4003,33 @@ def _render_future_and_youtube_hub_body(auto_load: bool = True, key_prefix: str 
             }
         _mobile_df(rev_df[show_rev_cols], pin_col="미래 산업", extra_config=rev_cfg)
 
-        st.markdown("###### 미래 산업 대장주 클릭해서 바로 정밀 분석하기")
+        st.markdown("###### 🇺🇸 미국 대장주 · 🇰🇷 국내 대표 수혜주 클릭해서 바로 정밀 분석하기")
         all_leaders = []
+        all_kr_leaders = []
         for ind in FUTURE_INDUSTRIES:
             sec_short = ind["sector"].split(" ", 1)[-1].split("·")[0].strip()
             for ltk in ind["leaders"]:
-                all_leaders.append((ltk, f"{ltk} ({sec_short})"))
+                all_leaders.append((ltk, ltk, f"🇺🇸 {ltk} ({sec_short})"))
+            for ktk, knm in (ind.get("kr_leaders") or []):
+                all_kr_leaders.append((ktk, knm, f"🇰🇷 {knm} ({sec_short})"))
         if hasattr(st, "grid"):
-            with st.grid(4, min_column_width=132, gap="xsmall"):
-                for ltk, llbl in all_leaders:
+            with st.grid(4, min_column_width=136, gap="xsmall"):
+                for ltk, lnm, llbl in all_leaders + all_kr_leaders:
                     st.button(
                         llbl,
                         key=f"{key_prefix}_pick_leader_{ltk}",
                         on_click=_on_pick_suggestion,
-                        args=(ltk, ltk),
+                        args=(ltk, lnm),
                         width="stretch",
                     )
         else:
             lcols = st.columns(4)
-            for idx_l, (ltk, llbl) in enumerate(all_leaders):
+            for idx_l, (ltk, lnm, llbl) in enumerate(all_leaders + all_kr_leaders):
                 lcols[idx_l % 4].button(
                     llbl,
                     key=f"{key_prefix}_pick_leader_{ltk}",
                     on_click=_on_pick_suggestion,
-                    args=(ltk, ltk),
+                    args=(ltk, lnm),
                     width="stretch",
                 )
 
